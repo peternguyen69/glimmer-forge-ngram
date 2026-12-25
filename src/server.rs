@@ -147,6 +147,11 @@ async fn metrics_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
         "cached_tokens_total": m.cached_tokens_total.load(Ordering::Relaxed),
         "gen_tokens_total": m.gen_tokens_total.load(Ordering::Relaxed),
         "spec_avg_tok_per_step": (avg_acc * 100.0).round() / 100.0,
+        "spec_steps_total": m.spec_steps_total.load(Ordering::Relaxed),
+        "spec_accepted_total": m.spec_accepted_total.load(Ordering::Relaxed),
+        "spec_draft_total": m.spec_draft_total.load(Ordering::Relaxed),
+        "spec_draft_accepted": m.spec_draft_accepted.load(Ordering::Relaxed),
+        "max_slots": m.max_slots,
         "vram_used_mib": total.saturating_sub(free) / (1024 * 1024),
         "vram_free_mib": free / (1024 * 1024),
     }))

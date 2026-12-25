@@ -749,15 +749,18 @@ impl<T> RingBuffer<T> {
                 let (free, _) = cuda::vram_info().unwrap_or((0, 0));
                 if free >= 3_000 * 1024 * 1024 {
                     match vision::VisionEncoder::load(&cli.mmproj) {
-                        Ok(v) => Some(v),
+                        Ok(v) => {
+                            tracing::info!("vision: mmproj resident — loaded at startup");
+                            Some(v)
+                        }
                         Err(e) => {
-                            tracing::warn!("Skipping VisionEncoder: {}", e);
+                            tracing::warn!("vision: resident load skipped ({})", e);
                             None
                         }
                     }
                 } else {
                     tracing::info!(
-                        "Auto-selecting On-Demand Vision VRAM-Swap ({:.2} GiB free < 2.93 GiB resident threshold; preserves >= 2 GiB headroom)",
+                        "vision: mmproj swap selected ({:.2} GiB free < 2.93 GiB resident threshold; preserves >= 2 GiB headroom)",
                         free as f64 / (1024.0 * 1024.0 * 1024.0)
                     );
                     None
@@ -767,7 +770,7 @@ impl<T> RingBuffer<T> {
             };
 
             let mmproj_swap_path = if vision.is_none() && !no_vision && cli.mmproj.exists() {
-                tracing::info!("1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})", cli.mmproj.display());
+                tracing::info!("vision: mmproj swap enabled (on-demand load/drop from {})", cli.mmproj.display());
                 Some(cli.mmproj.clone())
             } else {
                 None

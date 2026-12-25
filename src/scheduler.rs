@@ -59,6 +59,8 @@ pub struct ServerMetrics {
     pub gen_tokens_total: AtomicU64,
     pub spec_steps_total: AtomicU64,
     pub spec_accepted_total: AtomicU64,
+    pub spec_draft_total: AtomicU64,
+    pub spec_draft_accepted: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
     pub model_name: String,
@@ -99,7 +101,12 @@ struct ActiveSeq {
     gov: SpecGovernor,
     tx: mpsc::UnboundedSender<StreamEvent>,
     t_submit: Instant,
+    t_admit: Instant,
     t_first_tok: Option<Instant>,
+    spec_steps: u64,
+    spec_accepted: u64,
+    spec_draft: u64,
+    spec_draft_acc: u64,
     seen_thinking_switch: bool,
     started_in_thinking: bool,
     stopped_by_emit: bool,
@@ -110,6 +117,12 @@ impl ActiveSeq {
     fn emit_token(&mut self, tok: &Tokenizer, id: u32, eos: u32, eot: u32, eom: u32) -> bool {
         if self.t_first_tok.is_none() {
             self.t_first_tok = Some(Instant::now());
+            tracing::info!(
+                "slot {} req {} prompt done in {:.1} ms",
+                self.swa_slot,
+                self.req_id,
+                (Instant::now() - self.t_admit).as_secs_f64() * 1000.0,
+            );
         }
         if id == eos {
             self.stopped_by_emit = true;
@@ -203,6 +216,8 @@ pub fn spawn_scheduler(
         gen_tokens_total: AtomicU64::new(0),
         spec_steps_total: AtomicU64::new(0),
         spec_accepted_total: AtomicU64::new(0),
+        spec_draft_total: AtomicU64::new(0),
+        spec_draft_accepted: AtomicU64::new(0),
         max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
         max_slots: eng.kv.max_swa_slots,
         model_name,
@@ -397,6 +412,14 @@ pub fn spawn_scheduler(
                     };
                     let history = ptoks.clone();
 
+                    tracing::info!(
+                        "slot {} req {} prompt {} ({} cached) df_slot={} admitted",
+                        swa_slot,
+                        req.id,
+                        prompt_len,
+                        matched,
+                        df_slot.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+                    );
                     active.push(ActiveSeq {
                         req_id: req.id,
                         swa_slot,
@@ -430,7 +453,12 @@ pub fn spawn_scheduler(
                         gov: SpecGovernor::default(),
                         tx: req.tx,
                         t_submit: t_sub,
+                        t_admit: Instant::now(),
                         t_first_tok: None,
+                        spec_steps: 0,
+                        spec_accepted: 0,
+                        spec_draft: 0,
+                        spec_draft_acc: 0,
                         seen_thinking_switch: false,
                         started_in_thinking: req.started_in_thinking,
                         stopped_by_emit: false,
@@ -719,16 +747,24 @@ fn prepare_request(
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
                 let enc = if let Some(cached) = vis_cache.get(&h) {
+                    tracing::info!("vision: image cache hit (reused encoded image)");
                     cached.clone()
                 } else if let Some(vis) = vision {
+                    let t0 = std::time::Instant::now();
                     let e = Arc::new(vis.encode_image_bytes(bytes, 896 * 896)?);
+                    tracing::info!("vision: encoded {} tokens ({}x{}) via resident mmproj in {:.0} ms",
+                        e.n_tokens, e.grid_w, e.grid_h, t0.elapsed().as_secs_f64() * 1000.0);
                     if vis_cache.len() >= 16 { vis_cache.clear(); }
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(mp) = mmproj_swap_path {
+                    let t0 = std::time::Instant::now();
+                    tracing::info!("vision: loading mmproj swap from {}", mp.display());
                     let vis_tmp = VisionEncoder::load(mp)?;
                     let e = Arc::new(vis_tmp.encode_image_bytes(bytes, 896 * 896)?);
                     drop(vis_tmp);
+                    tracing::info!("vision: encoded {} tokens ({}x{}), mmproj swap dropped ({:.0} ms)",
+                        e.n_tokens, e.grid_w, e.grid_h, t0.elapsed().as_secs_f64() * 1000.0);
                     if vis_cache.len() >= 16 { vis_cache.clear(); }
                     vis_cache.insert(h, e.clone());
                     e
@@ -1169,6 +1205,12 @@ fn step_single_spec(
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);
+        seq.spec_steps += 1;
+        seq.spec_accepted += n_keep as u64;
+        metrics.spec_draft_total.fetch_add(n_nodes as u64, Ordering::Relaxed);
+        metrics.spec_draft_accepted.fetch_add(accepted.len() as u64, Ordering::Relaxed);
+        seq.spec_draft += n_nodes as u64;
+        seq.spec_draft_acc += accepted.len() as u64;
 
         if let Some(ref mut sf) = seq.suffix {
             if used_suffix { sf.on_verify(accepted.len(), bonus); }
@@ -1409,6 +1451,7 @@ fn step_batched_spec(
         let off = tree_offs[k];
         let n_nodes = trees[k].tokens.len();
         let seq = &mut active[si];
+        let draft_gen = trees[k].tokens.len();
         let (path, accepted, bonus) = verify_ze_tree(
             &trees[k],
             &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK],
@@ -1514,6 +1557,12 @@ fn step_batched_spec(
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);
+        seq.spec_steps += 1;
+        seq.spec_accepted += n_keep as u64;
+        metrics.spec_draft_total.fetch_add(draft_gen as u64, Ordering::Relaxed);
+        metrics.spec_draft_accepted.fetch_add(accepted.len() as u64, Ordering::Relaxed);
+        seq.spec_draft += draft_gen as u64;
+        seq.spec_draft_acc += accepted.len() as u64;
 
         if let Some(ref mut sf) = seq.suffix {
             if used_suf[k] {
@@ -1857,6 +1906,34 @@ fn finish_seq(
     let now = Instant::now();
     let ttft_ms = seq.t_first_tok.map(|t| (t - seq.t_submit).as_secs_f64() * 1000.0).unwrap_or(0.0);
     let gen_ms = seq.t_first_tok.map(|t| (now - t).as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let queue_ms = (seq.t_admit - seq.t_submit).as_secs_f64() * 1000.0;
+    let prefill_ms = seq.t_first_tok.map(|t| (t - seq.t_admit).as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let prompt_new = seq.prompt_len.saturating_sub(seq.cached_len);
+    let prefill_tps = if prefill_ms > 0.0 { prompt_new as f64 * 1000.0 / prefill_ms } else { 0.0 };
+    let decode_tps = if gen_ms > 0.1 { seq.gen_tokens.len() as f64 * 1000.0 / gen_ms } else { 0.0 };
+    let spec_tps = if seq.spec_steps > 0 { seq.spec_accepted as f64 / seq.spec_steps as f64 } else { 0.0 };
+    let accept_pct = if seq.spec_draft > 0 { seq.spec_draft_acc as f64 / seq.spec_draft as f64 * 100.0 } else { 0.0 };
+    tracing::info!(
+        "slot {} req {} df_slot={} prompt {} ({} cached) queue {:.1} ms | prefill {} tok in {:.1} ms ({:.1} tok/s) | decode {} tok in {:.1} ms ({:.1} tok/s) | spec {:.2} tok/step · accept {:.1}% ({} / {} draft) | elapsed {:.1} ms finish={}",
+        seq.swa_slot,
+        seq.req_id,
+        seq.dflash_slot.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+        seq.prompt_len,
+        seq.cached_len,
+        queue_ms,
+        prompt_new,
+        prefill_ms,
+        prefill_tps,
+        seq.gen_tokens.len(),
+        gen_ms,
+        decode_tps,
+        spec_tps,
+        accept_pct,
+        seq.spec_draft_acc,
+        seq.spec_draft,
+        (now - seq.t_submit).as_secs_f64() * 1000.0,
+        reason,
+    );
     let _ = seq.tx.send(StreamEvent::Done {
         prompt_tokens: seq.prompt_len,
         cached_tokens: seq.cached_len,
