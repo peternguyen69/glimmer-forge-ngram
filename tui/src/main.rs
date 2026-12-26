@@ -39,6 +39,7 @@ struct Config {
     max_ctx: Option<String>,
     max_slots: Option<String>,
     max_batch: Option<String>,
+    top_args: Vec<String>,
     extra_args: Vec<String>,
 }
 
@@ -63,6 +64,7 @@ fn parse_args_from(args: Vec<String>) -> Config {
         max_ctx: None,
         max_slots: None,
         max_batch: None,
+        top_args: vec![],
         extra_args: vec![],
     };
     let mut i = 0;
@@ -81,7 +83,8 @@ fn parse_args_from(args: Vec<String>) -> Config {
         };
         let mut skip_next = false;
         let known_value_flag = matches!(a.as_str(), "--exe" | "--port" | "--url" | "--gpu" | "--min-decode" | "--min-prefill" | "--log-lines"
-            | "--model" | "--draft" | "--mmproj" | "--max-ctx" | "--max-slots" | "--max-batch");
+            | "--model" | "--draft" | "--mmproj" | "--max-ctx" | "--max-slots" | "--max-batch"
+            | "--lora" | "--lora-scaled" | "--lora-scale");
         match a.as_str() {
             "--" => passthrough = true,
             "--exe" => set_next(&mut c, &|c, v| c.exe = v.to_string()),
@@ -99,11 +102,19 @@ fn parse_args_from(args: Vec<String>) -> Config {
             "--max-ctx" => set_next(&mut c, &|c, v| c.max_ctx = Some(v.to_string())),
             "--max-slots" => set_next(&mut c, &|c, v| c.max_slots = Some(v.to_string())),
             "--max-batch" => set_next(&mut c, &|c, v| c.max_batch = Some(v.to_string())),
+            // Top-level glimmer-forge flags: forwarded BEFORE `serve`,
+            // unlike extra_args which land after it.
+            "--lora" | "--lora-scaled" | "--lora-scale" => {
+                c.top_args.push(a.clone());
+                set_next(&mut c, &|c, v| c.top_args.push(v.to_string()));
+            }
             _ => {
                 // Serve-only flags pass through: --host/--draft-slots take a
                 // value, --flag=value is self-contained, bare positionals
                 // (e.g. a stray "serve") are dropped — spawn adds it.
-                if a.starts_with("--") && !a.contains('=') && matches!(a.as_str(), "--host" | "--draft-slots") {
+                if a.starts_with("--lora=") || a.starts_with("--lora-scaled=") || a.starts_with("--lora-scale=") {
+                    c.top_args.push(a);
+                } else if a.starts_with("--") && !a.contains('=') && matches!(a.as_str(), "--host" | "--draft-slots") {
                     c.extra_args.push(a);
                     if let Some(v) = args.get(i + 1) {
                         c.extra_args.push(v.clone());
@@ -901,7 +912,7 @@ fn spawn_child(cfg: &Config, st: &Arc<Mutex<State>>) -> Option<Child> {
             cmd.arg(flag).arg(v);
         }
     }
-    cmd.arg("serve").arg("--port").arg(cfg.port.to_string())
+    cmd.args(&cfg.top_args).arg("serve").arg("--port").arg(cfg.port.to_string())
         .args(&cfg.extra_args)
         .stdin(Stdio::null()) // key-reader thread owns the console; don't split keystrokes
         .stdout(Stdio::piped()).stderr(Stdio::piped());
