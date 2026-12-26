@@ -1,0 +1,33 @@
+# Glimmer Forge v0.2.3 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three first-class profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Shape-Aware `MixedIq` MMA Kernels (`4cf31f9`):**
+  - Added exact `int8` pre-scaling (`iq_mul_u8x4_s` for `Q2_K` `[0..45]`, `iq_mul_s8x4_s` for `IQ1_M` `[-15..15]`), cutting MMA count in half with zero rounding error.
+  - Added `iq_1wt_ldg_mma_kernel` (`wide_mat` = `n_tiles >= 656`, `M=9..32`), `iq_4ws_full_mma_kernel<KIND, TN, SPLIT_M>` (4-way split-K, 2 tiles/CTA for `q/g/wo/dn` saturation; `SPLIT_M=true` for non-wide `M=33..64`), and `iq_chunk_full_mma_kernel<KIND, CTA_NT>` (`kh`-staged `NS=2` `s_ring`, compact `uint2 s_q1m` saving `6 KB` SMEM so `IQ1_M` fits `48 KB` static SMEM with `0` spills and 2 CTAs/SM).
+- **Fused 8-Way Split-K `Q8_0` K+V MMA for `M >= 2` (`5dd340e`):**
+  - Added `gemv_q8_kv_pair_mma_kernel<TN>` / `glimmer_iq_q8_kv_pair_mma` wired in `src/engine.rs` whenever `M >= 2` and `attn_k`/`attn_v` are both `Q8_0`, replacing two under-occupied 2-to-8-CTA launches (`9.47 ms` at `M=64`).
+  - Routed `Q2_K`, `IQ1_S`, and `IQ1_M` `wide_mat` at `M=17..32` directly to `iq_chunk_full_mma_kernel<KIND, 4>`.
+- **Profile 2 `M=32/64` & Code-Gen Gains (`262.5 W`, RTX 3090 24 GB):**
+  - `DECODE M=32` (graph): `65.52 -> 54.01 ms` (`592.5 tok/s`, **`+21.3%`** vs `v0.2.2`).
+  - `DECODE M=64` (graph): `96.72 -> 83.63 ms` (`765.3 tok/s`, **`+15.7%`** vs `v0.2.2`).
+  - `spec-bench`: `CODE GEN` `85.2 -> 107.3 tok/s` (`+25.9%`), `CODE EDIT BURST` `394.7 -> 463.6 tok/s` (`+17.5%`).
+  - `64K` `long-ctx-bench`: `2,199.9 tok/s` cold prefill, `48.2 tok/s` `M=1` decode, `NIAH=2/2`, Radix warm TTFT `99.4 ms` (`299.6x`, `first_tok_exact=true`).
+- **Release Binary (`glimmer-forge.exe`):** `15,713,280` B, SHA-256 `710E686A23F89774ABA4C194457765530A2B211ABC6FB92896182A7034CC46BA`.
+- **Release Archive (`glimmer-forge-v0.2.3-win-cu131-sm86.zip`):** `6,805,980` B, SHA-256 `DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF`.
+
+## Verification Summary (Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+Reference RTX 3090 hardware peaks: `843.6 GB/s` practical / `936.2 GB/s` nominal HBM, `142 TFLOPS` FP16 TC, `284 TOPS` INT8 TC.
+
+- **Build & Tests:** `cargo clippy --release --all-targets -- -D warnings` clean, `41/41` `cargo test --release` (`0.94s`), Profile 2 `selftest` passed (`0` FAIL, `16/16` exact graph parity, `max_logit_diff=0.00000`).
+- **Profile 2 (`2M` `ISTA GSQ-RCO IQ3_XXS`, `--max-batch 2048`, `1,709 MiB` free VRAM):**
+  - Full `production_gate.py` (`roofline/2.0`): **`6/6` passed** (`sse`, `prefix`, `asymmetric`, `saturation`, `agentic`, `soak`: `24` iters, `0` err, `vram_d=-36.0 MiB`, `rss_d=+1.45 MiB`).
+  - `994`-tok prefill `1,241.88 tok/s` (`+8.7%` vs `v0.2.2`), `25.4K` prefill **`2,184.96 tok/s`** (`1.83x` vs `glimmer-turbo-win v0.7.2`), `N=1` **`84.84 tok/s`**, `N=8` **`226.22 tok/s`** (`+6.7%` vs `v0.2.2`, `1.41x` vs `glimmer-turbo-win v0.7.2`).
+  - Silicon `bench`: `M=1` **`17.13 ms` (`58.4 tok/s`)**, `M=4/8/16/32/64` **`141.8 / 285.9 / 421.8 / 592.5 / 765.3 tok/s`**, `PREFILL M=128/256/512/1024/2048` **`708.6 / 1,148.5 / 1,541.8 / 2,222.5 / 2,536.1 tok/s`**.
+  - Remaining honest gap: at `M=4..64`, `MixedIq` remains `1.45x..2.17x` slower than uniform `Q4TC_QE` (narrowed from `1.44x..2.52x` in `v0.2.2`).
+- **Profile 1 (`1M` `UD-Q4_K_XL` and Meta INT4, `2,487 MiB` free VRAM on `UD-Q4_K_XL`):**
+  - `UD-Q4_K_XL` `production_gate.py` (`roofline/2.0`): **`6/6` passed** (`soak`: `24` iters, `0` err, `vram_d=0.0 MiB`, `rss_d=+1.55 MiB`). `971`-tok prefill **`2,733.67 tok/s`**, `25.7K` prefill **`2,687.28 tok/s`** (`2.07x` vs `glimmer-turbo-win v0.7.2`), decode `@971` **`628.6 tok/s`** (`33.9 ms/step`, `21.33 tok/step`), `@25.7K` **`171.4 tok/s`** (`33.9 ms/step`, `5.82 tok/step`), `N=8` **`523.51 tok/s`** (`1.97x` vs `glimmer-turbo-win v0.7.2`).
+  - Meta INT4 regression `bench`: zero regression (`M=1` **`17.90 ms`**, `M=64` **`38.53 ms` / `1,661.1 tok/s`**, `PREFILL M=1024/2048` **`3,260.1 / 3,239.9 tok/s`**).

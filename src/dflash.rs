@@ -1,13 +1,14 @@
 use crate::config::DraftConfig;
 use crate::cuda::{
-    cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, vram_info, DevBuf, GraphExec, PinnedBuf,
-    Stream, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
+    cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize, cuda_check, vram_info, DevBuf, GraphExec,
+    PinnedBuf, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
-use crate::engine::GlimmerEngine;
+use crate::engine::{GlimmerEngine, ModelBackend};
 use crate::ffi::*;
-use crate::gguf::GgufFile;
+use crate::gguf::{ggml_type_name, GgufFile};
+use crate::iq::{BlockKind, MixedMatrix};
 use crate::weights::{pack_q4k_stacked_to_tc, Q4TcMatrix};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use half::f16;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,22 +26,57 @@ pub const HD_TOP_PAGES: usize = 23;
 pub const HD_LOCAL_TOKENS: usize = 512;
 pub const HD_TOK_Q8_BYTES: usize = 5 * 2 * 8 * 136; // 10,880 B/tok (Q8_G32 pre-RoPE K+V all 5 layers)
 pub const HD_PAGE_Q8_BYTES: usize = HD_PAGE * HD_TOK_Q8_BYTES; // 696,320 B = 680 KiB / 64-tok page
-pub const HD_STAGE_CHUNK_TOKS: usize = 256; // 4 pages (2.66 MiB) pinned H2D staging
-pub const HD_MAX_SCORE_PAGES: usize = 16384; // Supports up to 1,048,576 tokens!
+pub const HD_STAGE_CHUNK_TOKS: usize = 2048; // All 23 far pages (1472) + 512 local = 1984 tokens in 1 transfer!
+pub const HD_MAX_SCORE_PAGES: usize = 32768; // Supports up to 2,097,152 tokens (2M)!
+
+const DFLASH_N_EMBD: usize = 6656;
+const DFLASH_CONV_NGRP: usize = 416;
+// Leading f32 padding for StdQ4K mode so `dflash_conv_side1_add` can be reused as a
+// graph-safe f16 conv-side0 producer (its +2*n_grp / +2*n_embd base offsets then read side0).
+const DFLASH_CONV_DYN_PAD_FLOATS: usize = 2 * DFLASH_CONV_NGRP;
+const DFLASH_CONV_BASE_PAD_FLOATS: usize = 2 * DFLASH_N_EMBD;
+
+/// Q4_K drafter matrix storage, selected once for the whole GGUF (zero fallback):
+/// - `Uniform`: Meta official uniform Q4_K -> native `Q4TcMatrix` + `glimmer_q4tc_matmul`.
+/// - `StdQ4K`: standard non-uniform Q4_K (e.g. ISTA) -> `MixedMatrix(BlockKind::Q4K)` +
+///   `glimmer_iq_quant_half` / `glimmer_iq_matmul` (works with any target model backend).
+pub enum DraftWeightMat {
+    Uniform(Q4TcMatrix),
+    StdQ4K(MixedMatrix),
+}
+
+impl DraftWeightMat {
+    #[inline]
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Uniform(m) => m.cols,
+            Self::StdQ4K(m) => m.cols,
+        }
+    }
+}
+
+/// Drafter-owned scratch buffers allocated ONLY for standard non-uniform `Q4K` drafters
+/// (zero extra VRAM for Meta uniform `Q4Tc` DFlash!).
+pub struct DraftStdQ4kScratch {
+    pub iq_xq: DevBuf,    // [max_m_pad * max_k] bytes (uint2 IQ8 activation layout)
+    pub iq_sx32: DevBuf,  // [max_m_pad * (max_k / 32)] f32
+    pub iq_xsum16: DevBuf,// [max_m_pad * (max_k / 32)] short4
+    pub conv_tmp: DevBuf, // [max_m * 6656] f16 conv-side0 activation before IQ8 quant
+}
 
 pub struct DraftLayerWeights {
     pub attn_norm: DevBuf,      // [6656] f32
     pub attn_conv_base: DevBuf, // [6656, 2, 2] f32
     pub attn_conv_proj: DevBuf, // [1664, 6656] fp16 (pre-converted from bf16 for 71 TFLOPS TC!)
-    pub qkv: Q4TcMatrix,        // [6144, 6656] = Q(4096) | K(1024) | V(1024)
+    pub qkv: DraftWeightMat,    // [6144, 6656] = Q(4096) | K(1024) | V(1024)
     pub q_norm: DevBuf,         // [128] f32
     pub k_norm: DevBuf,         // [128] f32
-    pub wo: Q4TcMatrix,         // [6656, 4096]
+    pub wo: DraftWeightMat,     // [6656, 4096]
     pub ffn_norm: DevBuf,       // [6656] f32
     pub ffn_conv_base: DevBuf,  // [6656, 2, 2] f32
     pub ffn_conv_proj: DevBuf,  // [1664, 6656] fp16
-    pub ffn_gu: Q4TcMatrix,     // [39936, 6656]
-    pub ffn_down: Q4TcMatrix,   // [6656, 19968]
+    pub ffn_gu: DraftWeightMat, // [39936, 6656]
+    pub ffn_down: DraftWeightMat, // [6656, 19968]
 }
 
 #[derive(Clone)]
@@ -52,17 +88,17 @@ pub struct DraftLattice {
 
 pub struct DFlash2Drafter {
     pub cfg: DraftConfig,
-    pub fc: Q4TcMatrix,             // [6656, 33280]
+    pub std_q4k: bool,              // true -> standard non-uniform Q4_K (IQ matmul path)
+    pub std_scratch: Option<DraftStdQ4kScratch>, // allocated ONLY when std_q4k == true
+    pub fc: DraftWeightMat,         // [6656, 33280]
     pub enc_output_norm: DevBuf,    // [6656] f32
-    pub kv_ctx_all5: Q4TcMatrix,    // FUSED [10240, 6656] = all 5 layers' (K|V) in ONE GEMM!
+    pub kv_ctx_all5: DraftWeightMat,// FUSED [10240, 6656] = all 5 layers' (K|V) in ONE GEMM!
     pub k_norms_all5: DevBuf,       // [5, 128] f32
     pub layers: Vec<DraftLayerWeights>,
     pub output_norm: DevBuf,        // [6656] f32
     pub selector_hidden: DevBuf,    // [256, 6656] fp16
-    pub selector_prev_dev: Option<DevBuf>, // [202048, 256] bf16 on GPU (207 MiB total -> 0.03 ms GPU lattice!)
-    pub selector_next_dev: Option<DevBuf>, // [202048, 256] bf16 on GPU
-    pub selector_prev: Vec<u16>,    // CPU fallback if tight VRAM
-    pub selector_next: Vec<u16>,
+    pub selector_prev_dev: DevBuf, // [202048, 256] bf16 on GPU (0.03 ms GPU lattice)
+    pub selector_next_dev: DevBuf, // [202048, 256] bf16 on GPU
     pub max_slots: usize,
     pub ring_k: DevBuf,
     pub ring_v: DevBuf,
@@ -100,7 +136,6 @@ pub struct DFlash2Drafter {
     pub act_ratios: DevBuf,
     pub act_scales: DevBuf,
     pub act_sums: DevBuf,
-    pub draft_stream: Stream,
     pub draft_graphs: Mutex<HashMap<(usize, usize), GraphExec>>, // (batch_size, block_len)
 }
 
@@ -115,24 +150,96 @@ fn bf16_bytes_to_f16_devbuf(bytes: &[u8]) -> Result<DevBuf> {
     DevBuf::from_slice(&dst)
 }
 
+fn read_q4k_draft_bytes(g: &GgufFile, name: &str, uniform: bool) -> Result<Vec<u8>> {
+    if uniform {
+        let (_, bytes) = g.tensor_q4k_uniform_bytes(name)?;
+        Ok(bytes)
+    } else {
+        let info = g
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
+        if info.raw_type != 12 {
+            bail!(
+                "DFlash tensor '{}' expected Q4_K (raw_type=12), got {} (raw_type={})",
+                name,
+                ggml_type_name(info.raw_type),
+                info.raw_type
+            );
+        }
+        let (_, bytes) = g.tensor_bytes(name)?;
+        Ok(bytes)
+    }
+}
+
+fn pack_draft_q4k_refs(refs: &[(&[u8], usize)], cols: usize, uniform: bool) -> Result<DraftWeightMat> {
+    if uniform {
+        Ok(DraftWeightMat::Uniform(pack_q4k_stacked_to_tc(refs, cols)?))
+    } else {
+        Ok(DraftWeightMat::StdQ4K(MixedMatrix::from_raw_parts(refs, cols, BlockKind::Q4K)?))
+    }
+}
+
+fn tensor_bf16_bytes(g: &GgufFile, name: &str) -> Result<Vec<u8>> {
+    let info = g
+        .tensors
+        .get(name)
+        .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
+    if info.raw_type != 30 {
+        bail!(
+            "expected BF16 (raw_type=30) for DFlash tensor '{}', got {} (raw_type={})",
+            name,
+            ggml_type_name(info.raw_type),
+            info.raw_type
+        );
+    }
+    let (_, bytes) = g.tensor_bytes(name)?;
+    Ok(bytes)
+}
+
+fn load_conv_base(g: &GgufFile, name: &str, std_q4k: bool) -> Result<DevBuf> {
+    let vals = g.tensor_f32(name)?;
+    if vals.len() != 4 * DFLASH_N_EMBD {
+        bail!(
+            "DFlash conv base '{}' expected {} f32 values, got {}",
+            name,
+            4 * DFLASH_N_EMBD,
+            vals.len()
+        );
+    }
+    if std_q4k {
+        let mut padded = vec![0.0f32; DFLASH_CONV_BASE_PAD_FLOATS + vals.len()];
+        padded[DFLASH_CONV_BASE_PAD_FLOATS..].copy_from_slice(&vals);
+        DevBuf::from_slice(&padded)
+    } else {
+        DevBuf::from_slice(&vals)
+    }
+}
+
 impl DFlash2Drafter {
     pub fn load(path: &Path, max_slots: usize) -> Result<Self> {
         let t0 = std::time::Instant::now();
         let g = GgufFile::open(path, true)?;
+        let uniform_q4k = crate::iq::validate_dflash_q4k_compat(&g)?;
+        let std_q4k = !uniform_q4k;
         let cfg = DraftConfig::from_gguf(&g)?;
 
-        let (_, fc_bytes) = g.tensor_bytes("fc.weight")?;
-        let fc = pack_q4k_stacked_to_tc(&[(&fc_bytes, cfg.n_embd)], cfg.target_layers.len() * cfg.n_embd)?;
+        let fc_bytes = read_q4k_draft_bytes(&g, "fc.weight", uniform_q4k)?;
+        let fc = pack_draft_q4k_refs(
+            &[(fc_bytes.as_slice(), cfg.n_embd)],
+            cfg.target_layers.len() * cfg.n_embd,
+            uniform_q4k,
+        )?;
         drop(fc_bytes);
         let enc_output_norm = DevBuf::from_slice(&g.tensor_f32("enc.output_norm.weight")?)?;
         let output_norm = DevBuf::from_slice(&g.tensor_f32("output_norm.weight")?)?;
 
-        let (_, sh_bytes) = g.tensor_bytes("selector_hidden.weight")?;
+        let sh_bytes = tensor_bf16_bytes(&g, "selector_hidden.weight")?;
         let selector_hidden = bf16_bytes_to_f16_devbuf(&sh_bytes)?;
         drop(sh_bytes);
 
-        let (_, sp_bytes) = g.tensor_bytes("selector_predecessor.weight")?;
-        let (_, sn_bytes) = g.tensor_bytes("selector_successor.weight")?;
+        let sp_bytes = tensor_bf16_bytes(&g, "selector_predecessor.weight")?;
+        let sn_bytes = tensor_bf16_bytes(&g, "selector_successor.weight")?;
         let sp_vec: Vec<u16> = bytemuck::cast_slice::<u8, u16>(&sp_bytes).to_vec();
         let sn_vec: Vec<u16> = bytemuck::cast_slice::<u8, u16>(&sn_bytes).to_vec();
         drop((sp_bytes, sn_bytes));
@@ -146,49 +253,57 @@ impl DFlash2Drafter {
 
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
-            let (_, wq) = g.tensor_bytes(&format!("{}.attn_q.weight", p))?;
-            let (_, wk) = g.tensor_bytes(&format!("{}.attn_k.weight", p))?;
-            let (_, wv) = g.tensor_bytes(&format!("{}.attn_v.weight", p))?;
-            let qkv = pack_q4k_stacked_to_tc(&[(&wq, q_dim), (&wk, kv_dim), (&wv, kv_dim)], cfg.n_embd)?;
+            let wq = read_q4k_draft_bytes(&g, &format!("{}.attn_q.weight", p), uniform_q4k)?;
+            let wk = read_q4k_draft_bytes(&g, &format!("{}.attn_k.weight", p), uniform_q4k)?;
+            let wv = read_q4k_draft_bytes(&g, &format!("{}.attn_v.weight", p), uniform_q4k)?;
+            let qkv = pack_draft_q4k_refs(
+                &[(wq.as_slice(), q_dim), (wk.as_slice(), kv_dim), (wv.as_slice(), kv_dim)],
+                cfg.n_embd,
+                uniform_q4k,
+            )?;
             drop(wq);
             kv_all5_owned.push((wk, kv_dim));
             kv_all5_owned.push((wv, kv_dim));
 
-            let (_, wo_b) = g.tensor_bytes(&format!("{}.attn_output.weight", p))?;
-            let wo = pack_q4k_stacked_to_tc(&[(&wo_b, cfg.n_embd)], q_dim)?;
+            let wo_b = read_q4k_draft_bytes(&g, &format!("{}.attn_output.weight", p), uniform_q4k)?;
+            let wo = pack_draft_q4k_refs(&[(wo_b.as_slice(), cfg.n_embd)], q_dim, uniform_q4k)?;
             drop(wo_b);
 
-            let (_, fg) = g.tensor_bytes(&format!("{}.ffn_gate.weight", p))?;
-            let (_, fu) = g.tensor_bytes(&format!("{}.ffn_up.weight", p))?;
-            let ffn_gu = pack_q4k_stacked_to_tc(&[(&fg, cfg.n_ff), (&fu, cfg.n_ff)], cfg.n_embd)?;
+            let fg = read_q4k_draft_bytes(&g, &format!("{}.ffn_gate.weight", p), uniform_q4k)?;
+            let fu = read_q4k_draft_bytes(&g, &format!("{}.ffn_up.weight", p), uniform_q4k)?;
+            let ffn_gu = pack_draft_q4k_refs(
+                &[(fg.as_slice(), cfg.n_ff), (fu.as_slice(), cfg.n_ff)],
+                cfg.n_embd,
+                uniform_q4k,
+            )?;
             drop((fg, fu));
 
-            let (_, fd) = g.tensor_bytes(&format!("{}.ffn_down.weight", p))?;
-            let ffn_down = pack_q4k_stacked_to_tc(&[(&fd, cfg.n_embd)], cfg.n_ff)?;
+            let fd = read_q4k_draft_bytes(&g, &format!("{}.ffn_down.weight", p), uniform_q4k)?;
+            let ffn_down = pack_draft_q4k_refs(&[(fd.as_slice(), cfg.n_embd)], cfg.n_ff, uniform_q4k)?;
             drop(fd);
 
-            let (_, acp) = g.tensor_bytes(&format!("{}.attn_conv_proj.weight", p))?;
-            let (_, fcp) = g.tensor_bytes(&format!("{}.ffn_conv_proj.weight", p))?;
+            let acp = tensor_bf16_bytes(&g, &format!("{}.attn_conv_proj.weight", p))?;
+            let fcp = tensor_bf16_bytes(&g, &format!("{}.ffn_conv_proj.weight", p))?;
             let kn_vec = g.tensor_f32(&format!("{}.attn_k_norm.weight", p))?;
             k_norms_flat.extend_from_slice(&kn_vec);
 
             layers.push(DraftLayerWeights {
                 attn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_norm.weight", p))?)?,
-                attn_conv_base: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_conv_base", p))?)?,
+                attn_conv_base: load_conv_base(&g, &format!("{}.attn_conv_base", p), std_q4k)?,
                 attn_conv_proj: bf16_bytes_to_f16_devbuf(&acp)?,
                 qkv,
                 q_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_q_norm.weight", p))?)?,
                 k_norm: DevBuf::from_slice(&kn_vec)?,
                 wo,
                 ffn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_norm.weight", p))?)?,
-                ffn_conv_base: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_conv_base", p))?)?,
+                ffn_conv_base: load_conv_base(&g, &format!("{}.ffn_conv_base", p), std_q4k)?,
                 ffn_conv_proj: bf16_bytes_to_f16_devbuf(&fcp)?,
                 ffn_gu,
                 ffn_down,
             });
         }
         let kv_all5_parts: Vec<(&[u8], usize)> = kv_all5_owned.iter().map(|(v, r)| (v.as_slice(), *r)).collect();
-        let kv_ctx_all5 = pack_q4k_stacked_to_tc(&kv_all5_parts, cfg.n_embd)?;
+        let kv_ctx_all5 = pack_draft_q4k_refs(&kv_all5_parts, cfg.n_embd, uniform_q4k)?;
         drop(kv_all5_owned);
         let k_norms_all5 = DevBuf::from_slice(&k_norms_flat)?;
         drop(g);
@@ -200,20 +315,29 @@ impl DFlash2Drafter {
         let max_m = 64usize;
         let max_m_pad = 64usize;
         let max_nt = max_m_pad / 8;
+        let dyn_pad_floats = if std_q4k { DFLASH_CONV_DYN_PAD_FLOATS } else { 0 };
 
-        // Place selector_prev/next on GPU if >= 900 MiB VRAM free (207 MiB -> 200x faster 0.03 ms GPU lattice!)
-        let (free_now, _) = vram_info()?;
-        let (selector_prev_dev, selector_next_dev, selector_prev, selector_next) =
-            if free_now >= 900 * 1024 * 1024 {
-                let pd = DevBuf::from_slice(&sp_vec)?;
-                let nd = DevBuf::from_slice(&sn_vec)?;
-                (Some(pd), Some(nd), Vec::new(), Vec::new())
-            } else {
-                (None, None, sp_vec, sn_vec)
-            };
+        // Allocate IQ8 activation scratch ONLY for standard non-uniform Q4_K drafters.
+        let std_scratch = if std_q4k {
+            let max_k = fc.cols().max(cfg.n_ff).max(cfg.n_embd);
+            Some(DraftStdQ4kScratch {
+                iq_xq: DevBuf::alloc(max_m_pad * max_k)?,
+                iq_sx32: DevBuf::alloc(max_m_pad * (max_k / 32) * 4)?,
+                iq_xsum16: DevBuf::alloc(max_m_pad * (max_k / 32) * 8)?,
+                conv_tmp: DevBuf::alloc(max_m * DFLASH_N_EMBD * 2)?,
+            })
+        } else {
+            None
+        };
+
+        // Place selector_prev/next strictly on GPU (207 MiB -> 0.03 ms GPU lattice; zero CPU fallback)
+        let selector_prev_dev = DevBuf::from_slice(&sp_vec)?;
+        let selector_next_dev = DevBuf::from_slice(&sn_vec)?;
 
         let drafter = Self {
             cfg,
+            std_q4k,
+            std_scratch,
             fc,
             enc_output_norm,
             kv_ctx_all5,
@@ -223,8 +347,6 @@ impl DFlash2Drafter {
             selector_hidden,
             selector_prev_dev,
             selector_next_dev,
-            selector_prev,
-            selector_next,
             max_slots,
             ring_k,
             ring_v,
@@ -237,7 +359,7 @@ impl DFlash2Drafter {
             path_dev: DevBuf::alloc(max_m * 4)?,
             hidden: DevBuf::alloc(max_m * 6656 * 2)?,
             norm_buf: DevBuf::alloc(max_m * 6656 * 2)?,
-            dyn_buf: DevBuf::alloc(max_m * 1664 * 4)?,
+            dyn_buf: DevBuf::alloc((dyn_pad_floats + max_m * 1664) * 4)?,
             qkv_buf: DevBuf::alloc(max_m * 10240 * 2)?,
             attn_part_o: DevBuf::alloc(max_m * 10 * 32 * 128 * 4)?,
             attn_part_l: DevBuf::alloc(max_m * 10 * 32 * 4)?,
@@ -261,14 +383,22 @@ impl DFlash2Drafter {
             act_ratios: DevBuf::alloc(130 * max_m_pad * 4)?,
             act_scales: DevBuf::alloc(5 * max_m_pad * 4)?,
             act_sums: DevBuf::alloc(5 * max_nt * 64 * 8)?,
-            draft_stream: Stream::new()?,
             draft_graphs: Mutex::new(HashMap::new()),
         };
 
         let (free, total) = vram_info()?;
+        const MIN_FREE_AFTER_DRAFTER: usize = 768 * 1024 * 1024;
+        if free < MIN_FREE_AFTER_DRAFTER {
+            bail!(
+                "insufficient VRAM headroom after DFlash2Drafter load: only {:.2}/{:.2} GiB free (< 0.75 GiB dedicated VRAM guard to prevent WDDM shared-VRAM spillover); reduce --max-slots/--max-ctx or disable drafting",
+                free as f64 / (1024.0 * 1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         tracing::info!(
-            "Loaded DFlash2Drafter (5L, {} ring slots, fused 5L ctx KV, FP16 TC conv) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
+            "Loaded DFlash2Drafter (5L, {} ring slots, {}, fused 5L ctx KV, FP16 TC conv) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
             max_slots,
+            if std_q4k { "StdQ4K IQ MatMul" } else { "Uniform Q4TC" },
             t0.elapsed().as_secs_f64(),
             (total - free) as f64 / (1024.0 * 1024.0 * 1024.0),
             total as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -289,23 +419,176 @@ impl DFlash2Drafter {
         }
     }
 
+    #[inline]
+    fn std_scratch(&self) -> &DraftStdQ4kScratch {
+        self.std_scratch
+            .as_ref()
+            .expect("StdQ4K DFlash scratch must be allocated when std_q4k == true")
+    }
+
+    #[inline]
+    fn dyn_data_ptr(&self) -> *mut f32 {
+        let pad = if self.std_q4k { DFLASH_CONV_DYN_PAD_FLOATS } else { 0 };
+        unsafe { (self.dyn_buf.ptr as *mut f32).add(pad) }
+    }
+
+    #[inline]
+    fn conv_base_data_ptr(&self, buf: &DevBuf) -> *const f32 {
+        let pad = if self.std_q4k { DFLASH_CONV_BASE_PAD_FLOATS } else { 0 };
+        unsafe { (buf.ptr as *const f32).add(pad) }
+    }
+
+    #[inline]
+    fn quant_std_iq_half(&self, x: *const c_void, cols: usize, m: usize, m_pad: usize, stream: *mut c_void) {
+        let s = self.std_scratch();
+        unsafe {
+            glimmer_iq_quant_half(
+                x,
+                s.iq_xq.ptr,
+                s.iq_sx32.as_mut_ptr(),
+                s.iq_xsum16.ptr,
+                m as i32,
+                cols as i32,
+                m_pad as i32,
+                stream,
+            );
+        }
+    }
+
+    #[inline]
+    fn quant_std_iq_rmsnorm(
+        &self,
+        x: *const c_void,
+        weight: *const f32,
+        cols: usize,
+        m: usize,
+        m_pad: usize,
+        eps: f32,
+        stream: *mut c_void,
+    ) {
+        let s = self.std_scratch();
+        unsafe {
+            glimmer_iq_rmsnorm_only(
+                x,
+                weight,
+                s.iq_xq.ptr,
+                s.iq_sx32.as_mut_ptr(),
+                s.iq_xsum16.ptr,
+                m as i32,
+                cols as i32,
+                m_pad as i32,
+                eps,
+                stream,
+            );
+        }
+    }
+
+    #[inline]
+    fn swiglu_std_iq(&self, gu: *const c_void, m: usize, m_pad: usize, stream: *mut c_void) {
+        let s = self.std_scratch();
+        unsafe {
+            glimmer_iq_swiglu(
+                gu,
+                s.iq_xq.ptr,
+                s.iq_sx32.as_mut_ptr(),
+                s.iq_xsum16.ptr,
+                m as i32,
+                m_pad as i32,
+                stream,
+            );
+        }
+    }
+
+    /// StdQ4K conv-side0 -> f16: reuses the graph-safe `glimmer_dflash_conv_side1_add` kernel
+    /// with padded dyn/base pointers so its side1 offsets read the side0 weights/deltas, then
+    /// quantizes the f16 result to IQ8 for `glimmer_iq_matmul`.
+    fn conv_side0_std_and_quant(
+        &self,
+        h_in: *const c_void,
+        conv_base: &DevBuf,
+        m: usize,
+        m_pad: usize,
+        block_len: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let s = self.std_scratch();
+        let nbytes = m * DFLASH_N_EMBD * 2;
+        unsafe {
+            cuda_check(
+                cudaMemsetAsync(s.conv_tmp.ptr, 0, nbytes, stream),
+                "dflash std conv_side0 tmp zero",
+            )?;
+            glimmer_dflash_conv_side1_add(
+                h_in,
+                self.dyn_buf.ptr as *const f32,
+                conv_base.ptr as *const f32,
+                s.conv_tmp.ptr,
+                m as i32,
+                block_len as i32,
+                stream,
+            );
+        }
+        self.quant_std_iq_half(s.conv_tmp.ptr, DFLASH_N_EMBD, m, m_pad, stream);
+        Ok(())
+    }
+
+    #[inline]
+    fn launch_draft_mat(
+        &self,
+        mat: &DraftWeightMat,
+        y_ptr: *mut c_void,
+        m: usize,
+        m_pad: usize,
+        stream: *mut c_void,
+    ) {
+        match mat {
+            DraftWeightMat::Uniform(tc) => self.launch_q4tc(tc, y_ptr, m, m_pad, stream),
+            DraftWeightMat::StdQ4K(mix) => {
+                let s = self.std_scratch();
+                unsafe {
+                    glimmer_iq_matmul(
+                        mix.data.ptr,
+                        mix.rows as i32,
+                        mix.cols as i32,
+                        mix.kind as i32,
+                        s.iq_xq.ptr,
+                        s.iq_sx32.as_ptr(),
+                        s.iq_xsum16.ptr,
+                        y_ptr,
+                        mix.rows as i32,
+                        m as i32,
+                        m_pad as i32,
+                        stream,
+                    );
+                }
+            }
+        }
+    }
+
     /// FUSED single-GEMM + single-store context KV injection for ALL 5 draft layers!
     /// Optionally also captures pre-RoPE Q8_H128 K/V into pageable host RAM for Native Glimmer Forge HiDraft (0 WDDM bloat!).
-    pub fn inject_taps_ex(
+    fn inject_taps_impl(
         &self,
         taps_ptr: *const c_void,
         positions: &[i32],
         slots: &[i32],
         mut capture_out: Option<&mut Vec<u8>>,
+        defer_capture: bool,
         write_ring: bool,
         stream: *mut c_void,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let total = positions.len();
-        if total == 0 { return Ok(()); }
+        if total == 0 {
+            return Ok(0);
+        }
+        if defer_capture && total > self.max_m {
+            bail!("deferred hidraft capture length {} exceeds max_m {}", total, self.max_m);
+        }
         let mut off = 0usize;
+        let mut deferred_bytes = 0usize;
         while off < total {
             let chunk = (total - off).min(self.max_m);
-            let m_pad = ((chunk + 7) / 8) * 8;
+            let m_pad = chunk.div_ceil(8) * 8;
             if write_ring {
                 self.pos_dev.copy_from_host_async(bytemuck::cast_slice(&positions[off..off + chunk]), stream)?;
                 self.slot_dev.copy_from_host_async(bytemuck::cast_slice(&slots[off..off + chunk]), stream)?;
@@ -313,20 +596,40 @@ impl DFlash2Drafter {
             let src = unsafe { (taps_ptr as *const u8).add(off * 33280 * 2) as *const c_void };
 
             unsafe {
-                glimmer_quant_half_to_q8(
-                    src, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    chunk as i32, 33280, 5, 26, m_pad as i32, stream,
-                );
-                self.launch_q4tc(&self.fc, self.hidden.ptr, chunk, m_pad, stream);
-                glimmer_rmsnorm_to_q8(
-                    self.hidden.ptr, self.enc_output_norm.as_ptr(),
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    chunk as i32, m_pad as i32, self.cfg.rms_eps, stream,
-                );
-                // ONE GEMM for ALL 5 draft layers!
-                self.launch_q4tc(&self.kv_ctx_all5, self.qkv_buf.ptr, chunk, m_pad, stream);
+                match &self.fc {
+                    DraftWeightMat::Uniform(tc) => {
+                        glimmer_quant_half_to_q8(
+                            src, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                            self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                            chunk as i32, 33280, 5, 26, m_pad as i32, stream,
+                        );
+                        self.launch_q4tc(tc, self.hidden.ptr, chunk, m_pad, stream);
+                    }
+                    DraftWeightMat::StdQ4K(_) => {
+                        self.quant_std_iq_half(src, 33280, chunk, m_pad, stream);
+                        self.launch_draft_mat(&self.fc, self.hidden.ptr, chunk, m_pad, stream);
+                    }
+                }
+                match &self.kv_ctx_all5 {
+                    DraftWeightMat::Uniform(tc) => {
+                        glimmer_rmsnorm_to_q8(
+                            self.hidden.ptr, self.enc_output_norm.as_ptr(),
+                            self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                            self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                            chunk as i32, m_pad as i32, self.cfg.rms_eps, stream,
+                        );
+                        // ONE GEMM for ALL 5 draft layers!
+                        self.launch_q4tc(tc, self.qkv_buf.ptr, chunk, m_pad, stream);
+                    }
+                    DraftWeightMat::StdQ4K(_) => {
+                        self.quant_std_iq_rmsnorm(
+                            self.hidden.ptr, self.enc_output_norm.as_ptr(),
+                            DFLASH_N_EMBD, chunk, m_pad, self.cfg.rms_eps, stream,
+                        );
+                        // ONE GEMM for ALL 5 draft layers!
+                        self.launch_draft_mat(&self.kv_ctx_all5, self.qkv_buf.ptr, chunk, m_pad, stream);
+                    }
+                }
                 if write_ring {
                     glimmer_dflash_ctx_kv_store_all5(
                         self.qkv_buf.ptr,
@@ -341,7 +644,7 @@ impl DFlash2Drafter {
                         stream,
                     );
                 }
-                if let Some(ref mut out_vec) = capture_out {
+                if defer_capture || capture_out.is_some() {
                     glimmer_dflash_ctx_kv_capture_q8(
                         self.qkv_buf.ptr,
                         self.k_norms_all5.as_ptr(),
@@ -362,13 +665,52 @@ impl DFlash2Drafter {
                         ),
                         "hidraft capture D2H",
                     )?;
-                    cuda_check(cudaStreamSynchronize(stream), "hidraft capture sync")?;
-                    out_vec.extend_from_slice(&cap_p.as_slice()[..nbytes]);
+                    if defer_capture {
+                        deferred_bytes = nbytes;
+                    } else if let Some(ref mut out_vec) = capture_out {
+                        cuda_check(cudaStreamSynchronize(stream), "hidraft capture sync")?;
+                        out_vec.extend_from_slice(&cap_p.as_slice()[..nbytes]);
+                    }
                 }
             }
             off += chunk;
         }
+        Ok(deferred_bytes)
+    }
+
+    pub fn inject_taps_ex(
+        &self,
+        taps_ptr: *const c_void,
+        positions: &[i32],
+        slots: &[i32],
+        capture_out: Option<&mut Vec<u8>>,
+        write_ring: bool,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.inject_taps_impl(taps_ptr, positions, slots, capture_out, false, write_ring, stream)?;
         Ok(())
+    }
+
+    /// Zero-sync HiDraft capture: enqueues D2H copy into `hd_cap_host` on `stream` and returns `pending_bytes`.
+    /// Caller MUST call `read_hd_cap_host(pending_bytes, &mut out_vec)` after `stream` is next synced
+    /// (e.g. by `draft_block_batch_with_beg` or `forward_step_ex`) and before reusing `hd_cap_host`.
+    pub fn inject_taps_deferred(
+        &self,
+        taps_ptr: *const c_void,
+        positions: &[i32],
+        slots: &[i32],
+        write_ring: bool,
+        stream: *mut c_void,
+    ) -> Result<usize> {
+        self.inject_taps_impl(taps_ptr, positions, slots, None, true, write_ring, stream)
+    }
+
+    pub fn read_hd_cap_host(&self, nbytes: usize, out_vec: &mut Vec<u8>) {
+        if nbytes == 0 {
+            return;
+        }
+        let cap_p = self.hd_cap_host.lock().unwrap();
+        out_vec.extend_from_slice(&cap_p.as_slice()[..nbytes]);
     }
 
     pub fn inject_taps(
@@ -437,7 +779,9 @@ impl DFlash2Drafter {
                         self.cfg.rope_freq_base,
                         stream,
                     );
-                    cuda_check(cudaStreamSynchronize(stream), "hidraft stage chunk sync")?;
+                    if done + take < n_toks {
+                        cuda_check(cudaStreamSynchronize(stream), "hidraft stage chunk sync")?;
+                    }
                 }
             }
             done += take;
@@ -450,7 +794,8 @@ impl DFlash2Drafter {
     ///   2. Select top-23 far pages in ascending position order; skip H2D if top-23 set is unchanged!
     ///   3. Stage changed far pages (0..n_sel*64-1) + trailing 512 local tokens (n_sel*64..n_sel*64+511)
     ///      directly into `ring_k/ring_v` with contiguous synthetic NeoX RoPE positions!
-    ///   Returns `n_staged` (`<= 1,984`) so caller can lazy-append up to 48 new tokens before next rescore!
+    ///
+    /// Returns `n_staged` (`<= 1,984`) so caller can lazy-append up to 48 new tokens before next rescore!
     pub fn hidraft_score_and_stage(
         &self,
         eng: &GlimmerEngine,
@@ -472,14 +817,14 @@ impl DFlash2Drafter {
         }
         let local_start = valid_tokens - HD_LOCAL_TOKENS;
         let n_far = (local_start / HD_PAGE).min(HD_MAX_SCORE_PAGES);
-        let n_pages = ((valid_tokens + HD_PAGE - 1) / HD_PAGE).min(HD_MAX_SCORE_PAGES);
+        let n_pages = valid_tokens.div_ceil(HD_PAGE).min(HD_MAX_SCORE_PAGES);
         if n_far == 0 {
             return Ok(0);
         }
 
         let stream = eng.stream.raw;
         eng.scratch.page_tbl_dev.copy_from_host_async(bytemuck::cast_slice(page_tbl), stream)?;
-        let kq_scale = 1.0f32 / (eng.weights.cfg.head_dim as f32).sqrt();
+        let kq_scale = 1.0f32 / (eng.cfg().head_dim as f32).sqrt();
         unsafe {
             glimmer_hidraft_score_pages(
                 eng.kv.hidraft_q_ring.ptr,
@@ -529,8 +874,62 @@ impl DFlash2Drafter {
         new_pages.sort_unstable();
 
         let far_unchanged = *far_staged && *planned_pages == new_pages;
+        if !far_unchanged && take * HD_PAGE + HD_LOCAL_TOKENS <= HD_STAGE_CHUNK_TOKS {
+            // Single combined H2D + kernel for ALL far pages + trailing 512 local tokens (0 chunk syncs!)
+            let far_toks = take * HD_PAGE;
+            let tot_toks = far_toks + HD_LOCAL_TOKENS;
+            let nbytes = tot_toks * HD_TOK_Q8_BYTES;
+            {
+                let mut st_p = self.hd_stage_host.lock().unwrap();
+                let dst_slice = st_p.as_mut_slice();
+                for (k, &page_id) in new_pages.iter().enumerate() {
+                    let dst_off = k * HD_PAGE_Q8_BYTES;
+                    Self::copy_hd_range(
+                        hd_base,
+                        hd_tail,
+                        (page_id as usize) * HD_PAGE,
+                        HD_PAGE,
+                        &mut dst_slice[dst_off..dst_off + HD_PAGE_Q8_BYTES],
+                    );
+                }
+                let local_off = far_toks * HD_TOK_Q8_BYTES;
+                Self::copy_hd_range(
+                    hd_base,
+                    hd_tail,
+                    local_start,
+                    HD_LOCAL_TOKENS,
+                    &mut dst_slice[local_off..local_off + HD_LOCAL_TOKENS * HD_TOK_Q8_BYTES],
+                );
+                unsafe {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            self.hd_stage_dev.ptr,
+                            st_p.ptr as *const c_void,
+                            nbytes,
+                            CUDA_MEMCPY_HOST_TO_DEVICE,
+                            stream,
+                        ),
+                        "hidraft combined H2D",
+                    )?;
+                    glimmer_hidraft_stage_q8_to_ring(
+                        self.hd_stage_dev.ptr,
+                        self.ring_k.ptr,
+                        self.ring_v.ptr,
+                        dslot as i32,
+                        0,
+                        tot_toks as i32,
+                        self.cfg.rope_freq_base,
+                        stream,
+                    );
+                }
+            }
+            *planned_pages = new_pages;
+            *far_staged = true;
+            return Ok(tot_toks);
+        }
+
         if !far_unchanged {
-            // Pack up to 4 selected far pages (256 tokens) per pinned H2D transfer (6 syncs instead of 23!)
+            // Pack up to HD_STAGE_CHUNK_TOKS/HD_PAGE selected far pages per pinned H2D transfer
             let mut s_idx = 0usize;
             while s_idx < new_pages.len() {
                 let batch_pages = (new_pages.len() - s_idx).min(HD_STAGE_CHUNK_TOKS / HD_PAGE);
@@ -593,18 +992,33 @@ impl DFlash2Drafter {
         stream: *mut c_void,
     ) -> Result<()> {
         let m = batch_size * block_len;
-        let m_pad = ((m + 7) / 8) * 8;
+        let m_pad = m.div_ceil(8) * 8;
         let kq_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        let std_q4k = self.std_q4k;
+        let dyn_data = self.dyn_data_ptr();
 
         unsafe {
-            glimmer_dflash_embd_raw(
-                eng.weights.tok_embd.qs.ptr,
-                eng.weights.tok_embd.sm.ptr,
-                self.tokens_dev.as_ptr(),
-                self.hidden.ptr,
-                m as i32,
-                stream,
-            );
+            match &eng.backend {
+                ModelBackend::Q4Tc(w) => {
+                    glimmer_dflash_embd_raw(
+                        w.tok_embd.qs.ptr,
+                        w.tok_embd.sm.ptr,
+                        self.tokens_dev.as_ptr(),
+                        self.hidden.ptr,
+                        m as i32,
+                        stream,
+                    );
+                }
+                ModelBackend::MixedIq(w) => {
+                    glimmer_dflash_embd_bf16_raw(
+                        w.tok_embd_bf16.dev_ptr,
+                        self.tokens_dev.as_ptr(),
+                        self.hidden.ptr,
+                        m as i32,
+                        stream,
+                    );
+                }
+            }
 
             for il in 0..self.cfg.n_layer {
                 let layer = &self.layers[il];
@@ -614,15 +1028,21 @@ impl DFlash2Drafter {
                     m as i32, self.cfg.rms_eps, stream,
                 );
                 glimmer_dflash_f16_gemm(
-                    layer.attn_conv_proj.ptr, self.norm_buf.ptr, self.dyn_buf.as_mut_ptr(),
+                    layer.attn_conv_proj.ptr, self.norm_buf.ptr, dyn_data,
                     m as i32, 1664, 6656, stream,
                 );
-                glimmer_dflash_conv_side0_to_q8(
-                    self.norm_buf.ptr, self.dyn_buf.as_ptr(), layer.attn_conv_base.as_ptr(),
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, m_pad as i32, block_len as i32, stream,
-                );
-                self.launch_q4tc(&layer.qkv, self.qkv_buf.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.conv_side0_std_and_quant(
+                        self.norm_buf.ptr, &layer.attn_conv_base, m, m_pad, block_len, stream,
+                    )?;
+                } else {
+                    glimmer_dflash_conv_side0_to_q8(
+                        self.norm_buf.ptr, dyn_data, self.conv_base_data_ptr(&layer.attn_conv_base),
+                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.qkv, self.qkv_buf.ptr, m, m_pad, stream);
 
                 glimmer_dflash_noise_qk_rope(
                     self.qkv_buf.ptr, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
@@ -636,15 +1056,19 @@ impl DFlash2Drafter {
                     self.attn_out.ptr, m as i32, block_len as i32, il as i32, kq_scale, stream,
                 );
 
-                glimmer_quant_half_to_q8(
-                    self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, 4096, 1, 16, m_pad as i32, stream,
-                );
-                self.launch_q4tc(&layer.wo, self.proj_out.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.quant_std_iq_half(self.attn_out.ptr, 4096, m, m_pad, stream);
+                } else {
+                    glimmer_quant_half_to_q8(
+                        self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                        self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, 4096, 1, 16, m_pad as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.wo, self.proj_out.ptr, m, m_pad, stream);
 
                 glimmer_dflash_conv_side1_add(
-                    self.proj_out.ptr, self.dyn_buf.as_ptr(), layer.attn_conv_base.as_ptr(),
+                    self.proj_out.ptr, dyn_data, self.conv_base_data_ptr(&layer.attn_conv_base),
                     self.hidden.ptr, m as i32, block_len as i32, stream,
                 );
 
@@ -653,31 +1077,41 @@ impl DFlash2Drafter {
                     m as i32, self.cfg.rms_eps, stream,
                 );
                 glimmer_dflash_f16_gemm(
-                    layer.ffn_conv_proj.ptr, self.norm_buf.ptr, self.dyn_buf.as_mut_ptr(),
+                    layer.ffn_conv_proj.ptr, self.norm_buf.ptr, dyn_data,
                     m as i32, 1664, 6656, stream,
                 );
-                glimmer_dflash_conv_side0_to_q8(
-                    self.norm_buf.ptr, self.dyn_buf.as_ptr(), layer.ffn_conv_base.as_ptr(),
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, m_pad as i32, block_len as i32, stream,
-                );
-                self.launch_q4tc(&layer.ffn_gu, self.ffn_gu.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.conv_side0_std_and_quant(
+                        self.norm_buf.ptr, &layer.ffn_conv_base, m, m_pad, block_len, stream,
+                    )?;
+                } else {
+                    glimmer_dflash_conv_side0_to_q8(
+                        self.norm_buf.ptr, dyn_data, self.conv_base_data_ptr(&layer.ffn_conv_base),
+                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.ffn_gu, self.ffn_gu.ptr, m, m_pad, stream);
 
-                glimmer_swiglu_to_q8(
-                    self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
-                );
-                self.launch_q4tc(&layer.ffn_down, self.proj_out.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.swiglu_std_iq(self.ffn_gu.ptr, m, m_pad, stream);
+                } else {
+                    glimmer_swiglu_to_q8(
+                        self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                        self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.ffn_down, self.proj_out.ptr, m, m_pad, stream);
 
                 glimmer_dflash_conv_side1_add(
-                    self.proj_out.ptr, self.dyn_buf.as_ptr(), layer.ffn_conv_base.as_ptr(),
+                    self.proj_out.ptr, dyn_data, self.conv_base_data_ptr(&layer.ffn_conv_base),
                     self.hidden.ptr, m as i32, block_len as i32, stream,
                 );
             }
 
             // Skip ALL B anchor rows (for BOTH B==1 and B>1!) -> saves 12.5-25% of selector + lm_head + topk!
             let out_rows = batch_size * (block_len - 1);
-            let out_pad = ((out_rows + 7) / 8) * 8;
+            let out_pad = out_rows.div_ceil(8) * 8;
 
             glimmer_dflash_rmsnorm_non_anchor_f16(
                 self.hidden.ptr, self.output_norm.as_ptr(), self.norm_buf.ptr,
@@ -687,93 +1121,69 @@ impl DFlash2Drafter {
                 self.selector_hidden.ptr, self.norm_buf.ptr, self.gate_buf.as_mut_ptr(),
                 out_rows as i32, DF_RANK as i32, 6656, stream,
             );
-            glimmer_quant_half_to_q8(
-                self.norm_buf.ptr,
-                self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                out_rows as i32, 6656, 1, 26, out_pad as i32, stream,
-            );
-            self.launch_q4tc(&eng.weights.output, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
+            match &eng.backend {
+                ModelBackend::Q4Tc(w) => {
+                    glimmer_quant_half_to_q8(
+                        self.norm_buf.ptr,
+                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        out_rows as i32, 6656, 1, 26, out_pad as i32, stream,
+                    );
+                    self.launch_q4tc(&w.output, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
+                }
+                ModelBackend::MixedIq(w) => {
+                    let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
+                    let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                    glimmer_iq_quant_half(
+                        self.norm_buf.ptr,
+                        eng.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        out_rows as i32,
+                        6656,
+                        out_pad as i32,
+                        stream,
+                    );
+                    glimmer_iq_matmul(
+                        w.output.data.ptr,
+                        w.output.rows as i32,
+                        w.output.cols as i32,
+                        w.output.kind as i32,
+                        eng.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        eng.scratch.logits_raw.ptr,
+                        w.output.rows as i32,
+                        out_rows as i32,
+                        out_pad as i32,
+                        stream,
+                    );
+                }
+            }
 
             glimmer_logit_softcap_topk(
                 eng.scratch.logits_raw.ptr,
                 eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
+                std::ptr::null_mut(), std::ptr::null_mut(),
                 eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                out_rows as i32, eng.weights.cfg.n_vocab as i32, DF_TOP_K as i32,
+                std::ptr::null_mut(),
+                out_rows as i32, eng.cfg().n_vocab as i32, DF_TOP_K as i32,
                 1.0, 0.0, stream,
             );
 
-            if let (Some(ref sp), Some(ref sn)) = (&self.selector_prev_dev, &self.selector_next_dev) {
-                glimmer_dflash_selector_lattice(
-                    self.tokens_dev.as_ptr(),
-                    eng.scratch.topk_ids.as_ptr(),
-                    eng.scratch.topk_vals.as_ptr(),
-                    self.gate_buf.as_ptr(),
-                    sp.ptr,
-                    sn.ptr,
-                    self.lattice_scores_dev.as_mut_ptr(),
-                    batch_size as i32,
-                    block_len as i32,
-                    stream,
-                );
-            }
+            glimmer_dflash_selector_lattice(
+                self.tokens_dev.as_ptr(),
+                eng.scratch.topk_ids.as_ptr(),
+                eng.scratch.topk_vals.as_ptr(),
+                self.gate_buf.as_ptr(),
+                self.selector_prev_dev.ptr,
+                self.selector_next_dev.ptr,
+                self.lattice_scores_dev.as_mut_ptr(),
+                batch_size as i32,
+                block_len as i32,
+                stream,
+            );
         }
         Ok(())
-    }
-
-    fn build_lattice_from_rows(
-        &self,
-        anchor_tok: u32,
-        block_len: usize,
-        ids_h: &[i32],
-        vals_h: &[f32],
-        gate_h: &[f32],
-        row_base: usize,
-    ) -> DraftLattice {
-        let n_slots = block_len - 1;
-        let mut cand_ids = [[0u32; DF_TOP_K]; 15];
-        let mut scores = [[[-1e30f32; DF_TOP_K]; DF_TOP_K]; 15];
-
-        for e in 0..n_slots {
-            let row = row_base + e;
-            for c in 0..DF_TOP_K {
-                cand_ids[e][c] = ids_h[row * DF_TOP_K + c] as u32;
-            }
-            let g_row = &gate_h[row * DF_RANK..(row + 1) * DF_RANK];
-            let n_pred = if e == 0 { 1 } else { DF_TOP_K };
-
-            let mut succ = [[0.0f32; DF_RANK]; DF_TOP_K];
-            for c in 0..DF_TOP_K {
-                let cid = cand_ids[e][c] as usize;
-                let s_row = &self.selector_next[cid * DF_RANK..(cid + 1) * DF_RANK];
-                for r in 0..DF_RANK {
-                    succ[c][r] = bf16_to_f32(s_row[r]);
-                }
-            }
-
-            let mut cond = [0.0f32; DF_RANK];
-            for p in 0..n_pred {
-                let pid = if e == 0 { anchor_tok as usize } else { cand_ids[e - 1][p] as usize };
-                let p_row = &self.selector_prev[pid * DF_RANK..(pid + 1) * DF_RANK];
-                for r in 0..DF_RANK {
-                    cond[r] = bf16_to_f32(p_row[r]) * g_row[r];
-                }
-                for c in 0..DF_TOP_K {
-                    let mut dot = vals_h[row * DF_TOP_K + c];
-                    let sr = &succ[c];
-                    for r in 0..DF_RANK {
-                        dot += cond[r] * sr[r];
-                    }
-                    scores[e][p][c] = dot;
-                }
-            }
-            if e == 0 {
-                let row0 = scores[0][0];
-                for p in 1..DF_TOP_K {
-                    scores[0][p] = row0;
-                }
-            }
-        }
-        DraftLattice { block_len, cand_ids, scores }
     }
 
     /// CUDA-Graphed Batched DFlash-2 draft pass for `B=1..16` concurrent sequences (`B * block_len <= 64`)!
@@ -788,7 +1198,7 @@ impl DFlash2Drafter {
         block_len: usize,
     ) -> Result<Vec<DraftLattice>> {
         let batch_size = anchors.len();
-        if batch_size == 0 || block_len < 2 || block_len > DF_MAX_BLOCK || batch_size * block_len > self.max_m {
+        if batch_size == 0 || !(2..=DF_MAX_BLOCK).contains(&block_len) || batch_size * block_len > self.max_m {
             bail!("invalid batched draft: B={} block_len={}", batch_size, block_len);
         }
         let stream = eng.stream.raw;
@@ -818,93 +1228,63 @@ impl DFlash2Drafter {
         {
             let mut graphs = self.draft_graphs.lock().unwrap();
             let key = (batch_size, block_len);
-            if !graphs.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
                 let g = GraphExec::capture(stream, || {
                     self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)
                 })?;
-                graphs.insert(key, g);
+                e.insert(g);
             }
             graphs.get(&key).unwrap().launch(stream)?;
         }
 
         let out_rows = batch_size * (block_len - 1);
         let n_slots = block_len - 1;
-        if self.selector_prev_dev.is_some() {
-            let ids_p = self.ids_host.lock().unwrap();
-            let sc_p = self.scores_host.lock().unwrap();
-            let ids_bytes = out_rows * DF_TOP_K * 4;
-            let sc_bytes = out_rows * 256 * 4;
-            unsafe {
-                cuda_check(
-                    cudaMemcpyAsync(
-                        ids_p.ptr as *mut c_void,
-                        eng.scratch.topk_ids.ptr,
-                        ids_bytes,
-                        CUDA_MEMCPY_DEVICE_TO_HOST,
-                        stream,
-                    ),
-                    "dflash pinned ids D2H",
-                )?;
-                cuda_check(
-                    cudaMemcpyAsync(
-                        sc_p.ptr as *mut c_void,
-                        self.lattice_scores_dev.ptr,
-                        sc_bytes,
-                        CUDA_MEMCPY_DEVICE_TO_HOST,
-                        stream,
-                    ),
-                    "dflash pinned lattice D2H",
-                )?;
-            }
-            eng.stream.sync()?;
-            let ids_h: &[i32] = bytemuck::cast_slice(&ids_p.as_slice()[..ids_bytes]);
-            let sc_h: &[f32] = bytemuck::cast_slice(&sc_p.as_slice()[..sc_bytes]);
-            let mut out = Vec::with_capacity(batch_size);
-            for b in 0..batch_size {
-                let mut cand_ids = [[0u32; DF_TOP_K]; 15];
-                let mut scores = [[[-1e30f32; DF_TOP_K]; DF_TOP_K]; 15];
-                for e in 0..n_slots {
-                    let row = b * n_slots + e;
-                    for c in 0..DF_TOP_K {
-                        cand_ids[e][c] = ids_h[row * DF_TOP_K + c] as u32;
-                    }
-                    let sr = &sc_h[row * 256..(row + 1) * 256];
-                    for p in 0..DF_TOP_K {
-                        scores[e][p].copy_from_slice(&sr[p * DF_TOP_K..(p + 1) * DF_TOP_K]);
-                    }
-                }
-                out.push(DraftLattice { block_len, cand_ids, scores });
-            }
-            Ok(out)
-        } else {
-            eng.stream.sync()?;
-            let mut ids_h = vec![0i32; out_rows * DF_TOP_K];
-            let mut vals_h = vec![0.0f32; out_rows * DF_TOP_K];
-            let mut gate_h = vec![0.0f32; out_rows * DF_RANK];
-            eng.scratch.topk_ids.copy_to_host(bytemuck::cast_slice_mut(&mut ids_h))?;
-            eng.scratch.topk_vals.copy_to_host(bytemuck::cast_slice_mut(&mut vals_h))?;
-            self.gate_buf.copy_to_host(bytemuck::cast_slice_mut(&mut gate_h))?;
-
-            let mut out = Vec::with_capacity(batch_size);
-            for b in 0..batch_size {
-                let row_base = b * n_slots;
-                out.push(self.build_lattice_from_rows(anchors[b], block_len, &ids_h, &vals_h, &gate_h, row_base));
-            }
-            Ok(out)
+        let ids_p = self.ids_host.lock().unwrap();
+        let sc_p = self.scores_host.lock().unwrap();
+        let ids_bytes = out_rows * DF_TOP_K * 4;
+        let sc_bytes = out_rows * 256 * 4;
+        unsafe {
+            cuda_check(
+                cudaMemcpyAsync(
+                    ids_p.ptr as *mut c_void,
+                    eng.scratch.topk_ids.ptr,
+                    ids_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                ),
+                "dflash pinned ids D2H",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    sc_p.ptr as *mut c_void,
+                    self.lattice_scores_dev.ptr,
+                    sc_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                ),
+                "dflash pinned lattice D2H",
+            )?;
         }
-    }
-
-    pub fn draft_block_batch(
-        &self,
-        eng: &GlimmerEngine,
-        anchors: &[u32],
-        pos0s: &[usize],
-        slots: &[usize],
-        ctx_lens: &[usize],
-        block_len: usize,
-    ) -> Result<Vec<DraftLattice>> {
-        let begs = vec![0usize; anchors.len()];
-        self.draft_block_batch_with_beg(eng, anchors, pos0s, slots, ctx_lens, &begs, block_len)
+        eng.stream.sync()?;
+        let ids_h: &[i32] = bytemuck::cast_slice(&ids_p.as_slice()[..ids_bytes]);
+        let sc_h: &[f32] = bytemuck::cast_slice(&sc_p.as_slice()[..sc_bytes]);
+        let mut out = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            let mut cand_ids = [[0u32; DF_TOP_K]; 15];
+            let mut scores = [[[-1e30f32; DF_TOP_K]; DF_TOP_K]; 15];
+            for e in 0..n_slots {
+                let row = b * n_slots + e;
+                for c in 0..DF_TOP_K {
+                    cand_ids[e][c] = ids_h[row * DF_TOP_K + c] as u32;
+                }
+                let sr = &sc_h[row * 256..(row + 1) * 256];
+                for p in 0..DF_TOP_K {
+                    scores[e][p].copy_from_slice(&sr[p * DF_TOP_K..(p + 1) * DF_TOP_K]);
+                }
+            }
+            out.push(DraftLattice { block_len, cand_ids, scores });
+        }
+        Ok(out)
     }
 
     /// CUDA-Graphed single-sequence DFlash-2 draft block forward pass + bilinear selector lattice!

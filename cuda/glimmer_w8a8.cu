@@ -346,13 +346,15 @@ __global__ void w8a8_scale_epilogue_kernel(
     int tile_m, int n_rows, int row_off, int total_rows
 ) {
     const int t = blockIdx.y;
-    const int r = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
-    if (t >= tile_m || r + 1 >= n_rows) return;
+    const int r = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (t >= tile_m || r + 3 >= n_rows) return;
     const float xs = x_scale[t];
-    const int2 cv = *reinterpret_cast<const int2*>(C_i32 + (size_t)t * n_rows + r);
-    const float2 ws = *reinterpret_cast<const float2*>(w_scale + r);
-    *reinterpret_cast<half2*>(Y + (size_t)t * total_rows + row_off + r) =
-        __floats2half2_rn((float)cv.x * ws.x * xs, (float)cv.y * ws.y * xs);
+    const int4 cv  = *reinterpret_cast<const int4*>(C_i32 + (size_t)t * n_rows + r);
+    const float4 ws = *reinterpret_cast<const float4*>(w_scale + r);
+    const half2 h0 = __floats2half2_rn((float)cv.x * ws.x * xs, (float)cv.y * ws.y * xs);
+    const half2 h1 = __floats2half2_rn((float)cv.z * ws.z * xs, (float)cv.w * ws.w * xs);
+    *reinterpret_cast<uint2*>(Y + (size_t)t * total_rows + row_off + r) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
 }
 
 // ============================================================================
@@ -385,6 +387,108 @@ extern "C" void glimmer_w8a8_quant_act(
     } else {
         w8a8_quant_act_wht256_kernel<3><<<M, 1024, 0, stream>>>(
             (const half*)X0, (const half*)X1, norm_w, (int8_t*)X_i8, x_scale, M, cols, eps);
+    }
+}
+
+extern "C" void glimmer_iq_dequant_wht256_to_i8(
+    const void* data, int rows, int cols, int kind,
+    void* W_i8, float* w_scale, cudaStream_t stream
+);
+
+extern "C" void glimmer_w8a8_iq_qkvg_matmul(
+    const void* dq, int rq, int kq,
+    const void* dk, int rk, int kk,
+    const void* dv, int rv, int kv,
+    const void* dg, int rg, int kg,
+    int cols,
+    const void* X_i8, const float* x_scale,
+    void* W_i8_scratch, float* w_scale_scratch, void* C_i32_scratch,
+    void* Y, int y_stride, int M, int c_i32_budget_bytes,
+    cudaStream_t stream
+) {
+    const int total_r = rq + rk + rv + rg;
+    if (M <= 0 || total_r <= 0 || cols <= 0) return;
+    if (!g_w8a8_cublas) cublasCreate(&g_w8a8_cublas);
+    cublasSetStream(g_w8a8_cublas, stream);
+
+    int8_t* w_base = reinterpret_cast<int8_t*>(W_i8_scratch);
+    glimmer_iq_dequant_wht256_to_i8(dq, rq, cols, kq, w_base, w_scale_scratch, stream);
+    glimmer_iq_dequant_wht256_to_i8(dk, rk, cols, kk, w_base + static_cast<size_t>(rq) * cols, w_scale_scratch + rq, stream);
+    glimmer_iq_dequant_wht256_to_i8(dv, rv, cols, kv, w_base + static_cast<size_t>(rq + rk) * cols, w_scale_scratch + rq + rk, stream);
+    glimmer_iq_dequant_wht256_to_i8(dg, rg, cols, kg, w_base + static_cast<size_t>(rq + rk + rv) * cols, w_scale_scratch + rq + rk + rv, stream);
+
+    const int32_t alpha = 1;
+    const int32_t beta  = 0;
+    int max_tile_m = c_i32_budget_bytes / (total_r * 4);
+    max_tile_m = (max_tile_m / 64) * 64;
+    if (max_tile_m < 64) max_tile_m = 64;
+    if (max_tile_m > M) max_tile_m = M;
+
+    for (int m0 = 0; m0 < M; m0 += max_tile_m) {
+        const int tm = (M - m0 < max_tile_m) ? (M - m0) : max_tile_m;
+        const int8_t* x_sub = reinterpret_cast<const int8_t*>(X_i8) + static_cast<size_t>(m0) * cols;
+        cublasGemmEx(
+            g_w8a8_cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            total_r, tm, cols,
+            &alpha,
+            W_i8_scratch, CUDA_R_8I, cols,
+            x_sub,        CUDA_R_8I, cols,
+            &beta,
+            C_i32_scratch, CUDA_R_32I, total_r,
+            CUBLAS_COMPUTE_32I,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        dim3 egrid(((total_r / 4) + 255) / 256, tm);
+        w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
+            reinterpret_cast<const int32_t*>(C_i32_scratch), w_scale_scratch, x_scale + m0,
+            reinterpret_cast<half*>(Y) + static_cast<size_t>(m0) * y_stride, tm, total_r, 0, y_stride
+        );
+    }
+}
+
+extern "C" void glimmer_w8a8_iq_matmul(
+    const void* data,
+    int rows, int cols, int kind,
+    const void* X_i8, const float* x_scale,
+    void* W_i8_scratch, float* w_scale_scratch, void* C_i32_scratch,
+    void* Y, int y_stride, int y_row_off,
+    int M, int c_i32_budget_bytes,
+    cudaStream_t stream
+) {
+    if (M <= 0 || rows <= 0 || cols <= 0) return;
+    if (!g_w8a8_cublas) cublasCreate(&g_w8a8_cublas);
+    cublasSetStream(g_w8a8_cublas, stream);
+
+    glimmer_iq_dequant_wht256_to_i8(data, rows, cols, kind, W_i8_scratch, w_scale_scratch, stream);
+
+    const int32_t alpha = 1;
+    const int32_t beta  = 0;
+    int max_tile_m = c_i32_budget_bytes / (rows * 4);
+    max_tile_m = (max_tile_m / 64) * 64;
+    if (max_tile_m < 64) max_tile_m = 64;
+    if (max_tile_m > M) max_tile_m = M;
+
+    for (int m0 = 0; m0 < M; m0 += max_tile_m) {
+        const int tm = (M - m0 < max_tile_m) ? (M - m0) : max_tile_m;
+        const int8_t* x_sub = (const int8_t*)X_i8 + (size_t)m0 * cols;
+        cublasGemmEx(
+            g_w8a8_cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            rows, tm, cols,
+            &alpha,
+            W_i8_scratch, CUDA_R_8I, cols,
+            x_sub,        CUDA_R_8I, cols,
+            &beta,
+            C_i32_scratch, CUDA_R_32I, rows,
+            CUBLAS_COMPUTE_32I,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        dim3 egrid(((rows / 4) + 255) / 256, tm);
+        w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
+            (const int32_t*)C_i32_scratch, w_scale_scratch, x_scale + m0,
+            (half*)Y + (size_t)m0 * y_stride, tm, rows, y_row_off, y_stride
+        );
     }
 }
 
@@ -432,7 +536,7 @@ extern "C" void glimmer_w8a8_q4tc_matmul(
                 CUBLAS_COMPUTE_32I,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP
             );
-            dim3 egrid(((nr / 2) + 255) / 256, tm);
+            dim3 egrid(((nr / 4) + 255) / 256, tm);
             w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
                 (const int32_t*)C_i32_scratch, w_scale_scratch, x_scale + m0,
                 (half*)Y + (size_t)m0 * rows, tm, nr, ro, rows

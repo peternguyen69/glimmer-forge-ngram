@@ -7,6 +7,7 @@ use crate::chat::{
 use crate::cuda::vram_info;
 use crate::scheduler::{EngineSchedulerHandle, GenRequest, StreamEvent};
 use crate::spec::SampleParams;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -59,6 +60,73 @@ pub struct ChatCompletionReq {
     pub chat_template_kwargs: Option<Value>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub logprobs: Option<Value>,
+    #[serde(default)]
+    pub top_logprobs: Option<Value>,
+}
+
+pub fn parse_openai_logprobs_params(
+    logprobs: Option<&Value>,
+    top_logprobs: Option<&Value>,
+) -> Result<Option<usize>, (String, &'static str)> {
+    let want_lp = match logprobs {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(("'logprobs' must be a boolean".to_string(), "logprobs")),
+    };
+    let top_n = match top_logprobs {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                if u <= 20 {
+                    Some(u as usize)
+                } else {
+                    return Err((
+                        format!("'top_logprobs' ({}) must be between 0 and 20", u),
+                        "top_logprobs",
+                    ));
+                }
+            } else {
+                return Err((
+                    "'top_logprobs' must be an integer between 0 and 20".to_string(),
+                    "top_logprobs",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err((
+                "'top_logprobs' must be an integer between 0 and 20".to_string(),
+                "top_logprobs",
+            ))
+        }
+    };
+    if top_n.is_some() && !want_lp {
+        return Err((
+            "'top_logprobs' may only be set when 'logprobs' is true".to_string(),
+            "top_logprobs",
+        ));
+    }
+    Ok(if want_lp {
+        Some(top_n.unwrap_or(0))
+    } else {
+        None
+    })
+}
+
+fn openai_invalid_request(message: String, param: Option<&str>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": param,
+                "code": Value::Null
+            }
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,8 +215,8 @@ async fn metrics_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
         "cached_tokens_total": m.cached_tokens_total.load(Ordering::Relaxed),
         "gen_tokens_total": m.gen_tokens_total.load(Ordering::Relaxed),
         "spec_avg_tok_per_step": (avg_acc * 100.0).round() / 100.0,
-        "spec_steps_total": m.spec_steps_total.load(Ordering::Relaxed),
-        "spec_accepted_total": m.spec_accepted_total.load(Ordering::Relaxed),
+        "spec_steps_total": steps,
+        "spec_accepted_total": acc,
         "spec_draft_total": m.spec_draft_total.load(Ordering::Relaxed),
         "spec_draft_accepted": m.spec_draft_accepted.load(Ordering::Relaxed),
         "max_slots": m.max_slots,
@@ -159,8 +227,22 @@ async fn metrics_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
 
 async fn chat_completions_handler(
     State(st): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionReq>,
+    payload: Result<Json<ChatCompletionReq>, JsonRejection>,
 ) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => {
+            let msg = rej.body_text();
+            let param = if msg.contains("top_logprobs") {
+                Some("top_logprobs")
+            } else if msg.contains("logprobs") {
+                Some("logprobs")
+            } else {
+                None
+            };
+            return openai_invalid_request(msg, param);
+        }
+    };
     let model_id = if req.model.is_empty() {
         st.sched.metrics.model_name.clone()
     } else {
@@ -240,6 +322,11 @@ async fn chat_completions_handler(
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
     let stop_strings = parse_stops(&req.stop);
     let stream_mode = req.stream.unwrap_or(false);
+    let logprobs_top_n = match parse_openai_logprobs_params(req.logprobs.as_ref(), req.top_logprobs.as_ref()) {
+        Ok(v) => v,
+        Err((msg, param)) => return openai_invalid_request(msg, Some(param)),
+    };
+    let want_logprobs = logprobs_top_n.is_some();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let req_id = st.sched.submit(GenRequest {
@@ -250,6 +337,7 @@ async fn chat_completions_handler(
         stop_strings,
         json_mode,
         started_in_thinking: start_thinking,
+        logprobs_top_n,
         tx,
     });
 
@@ -264,15 +352,25 @@ async fn chat_completions_handler(
         tokio::spawn(async move {
             let mut raw_buf = String::new();
             let mut parser = MuseStreamParser::new(start_thinking, has_tools);
-            let send_delta = |key: &str, val: &str| -> bool {
+            let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
+            let send_delta = |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
                 if let Ok(esc) = serde_json::to_string(val) {
-                    let mut s = String::with_capacity(sse_prefix.len() + key.len() + esc.len() + 32);
+                    let lp_str = match lps {
+                        Some(items) => match serde_json::to_string(&items) {
+                            Ok(j) => format!(",\"logprobs\":{{\"content\":{}}}", j),
+                            Err(_) => ",\"logprobs\":null".to_string(),
+                        },
+                        None => ",\"logprobs\":null".to_string(),
+                    };
+                    let mut s = String::with_capacity(sse_prefix.len() + key.len() + esc.len() + lp_str.len() + 32);
                     s.push_str(&sse_prefix);
                     s.push('"');
                     s.push_str(key);
                     s.push_str("\":");
                     s.push_str(&esc);
-                    s.push_str("},\"finish_reason\":null}]}");
+                    s.push('}');
+                    s.push_str(&lp_str);
+                    s.push_str(",\"finish_reason\":null}]}");
                     return sse_tx.send(Ok(Event::default().data(s))).is_ok();
                 }
                 true
@@ -284,16 +382,34 @@ async fn chat_completions_handler(
                     _ = sse_tx.closed() => break,
                     maybe_ev = rx.recv() => match maybe_ev {
                         Some(ev) => ev,
-                        None => break,
+                        None => {
+                            // Scheduler dropped the request sender without a terminal Done/Error.
+                            // Emit an explicit error + [DONE] so clients never observe a truncated
+                            // chunked SSE body instead of a clean terminal frame.
+                            tracing::error!("SSE request stream closed without a terminal event (req {})", req_id);
+                            let err = json!({"error": {"message": "request stream closed unexpectedly"}});
+                            let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
+                            let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                            break;
+                        }
                     }
                 };
                 match ev {
-                    StreamEvent::Token { text, .. } => {
+                    StreamEvent::Token { text, logprob, .. } => {
                         raw_buf.push_str(&text);
-                        for d in parser.push(&text) {
+                        if let Some(lp) = logprob {
+                            pending_lps.push(lp);
+                        }
+                        let deltas = parser.push(&text);
+                        for d in deltas {
+                            let lps = if want_logprobs {
+                                Some(std::mem::take(&mut pending_lps))
+                            } else {
+                                None
+                            };
                             let ok = match d {
-                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s),
-                                StreamDelta::Content(s) => send_delta("content", &s),
+                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s, lps),
+                                StreamDelta::Content(s) => send_delta("content", &s, lps),
                             };
                             if !ok {
                                 return;
@@ -306,12 +422,19 @@ async fn chat_completions_handler(
                         completion_tokens,
                         ttft_ms,
                         gen_ms,
+                        draft_n_accepted,
                         finish_reason,
+                        logprobs: _,
                     } => {
                         for d in parser.finish() {
+                            let lps = if want_logprobs {
+                                Some(std::mem::take(&mut pending_lps))
+                            } else {
+                                None
+                            };
                             let ok = match d {
-                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s),
-                                StreamDelta::Content(s) => send_delta("content", &s),
+                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s, lps),
+                                StreamDelta::Content(s) => send_delta("content", &s, lps),
                             };
                             if !ok {
                                 return;
@@ -327,6 +450,11 @@ async fn chat_completions_handler(
                         if !parsed.tool_calls.is_empty() {
                             fin = "tool_calls".to_string();
                             for (i, tc) in parsed.tool_calls.iter().enumerate() {
+                                let lp_val = if want_logprobs {
+                                    json!({ "content": std::mem::take(&mut pending_lps) })
+                                } else {
+                                    Value::Null
+                                };
                                 let tc_chunk = json!({
                                     "id": cid,
                                     "object": "chat.completion.chunk",
@@ -341,6 +469,7 @@ async fn chat_completions_handler(
                                                 "function": { "name": tc.name, "arguments": tc.arguments }
                                             }]
                                         },
+                                        "logprobs": lp_val,
                                         "finish_reason": null
                                     }]
                                 });
@@ -349,10 +478,27 @@ async fn chat_completions_handler(
                                 }
                             }
                         }
+                        if want_logprobs && !pending_lps.is_empty() {
+                            let flush_chunk = json!({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "logprobs": { "content": std::mem::take(&mut pending_lps) },
+                                    "finish_reason": null
+                                }]
+                            });
+                            if sse_tx.send(Ok(Event::default().data(flush_chunk.to_string()))).is_err() {
+                                return;
+                            }
+                        }
                         let reasoning_toks = parser.reasoning_tokens.min(completion_tokens);
+                        let choice0 = json!({"index": 0, "delta": {}, "logprobs": Value::Null, "finish_reason": fin});
                         let final_chunk = json!({
                             "id": cid, "object": "chat.completion.chunk", "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": fin}],
+                            "choices": [choice0],
                             "usage": {
                                 "prompt_tokens": prompt_tokens,
                                 "completion_tokens": completion_tokens,
@@ -365,6 +511,7 @@ async fn chat_completions_handler(
                                 "cache_n": cached_tokens,
                                 "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
                                 "predicted_n": completion_tokens,
+                                "draft_n_accepted": draft_n_accepted,
                                 "predicted_ms": (gen_ms * 10.0).round() / 10.0,
                                 "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
                                 "gen_ms": (gen_ms * 10.0).round() / 10.0,
@@ -379,6 +526,7 @@ async fn chat_completions_handler(
                         tracing::error!("SSE request error: {}", e);
                         let err = json!({"error": {"message": e}});
                         let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
                     }
                 }
@@ -395,7 +543,9 @@ async fn chat_completions_handler(
         let mut completion_tokens = 0;
         let mut ttft_ms = 0.0;
         let mut gen_ms = 0.0;
+        let mut draft_n_accepted = 0usize;
         let mut finish_reason = "stop".to_string();
+        let mut logprobs_out = None;
 
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -406,14 +556,18 @@ async fn chat_completions_handler(
                     completion_tokens: gt,
                     ttft_ms: tm,
                     gen_ms: gm,
+                    draft_n_accepted: dna,
                     finish_reason: fr,
+                    logprobs: lps,
                 } => {
                     prompt_tokens = pt;
                     cached_tokens = ct;
                     completion_tokens = gt;
                     ttft_ms = tm;
                     gen_ms = gm;
+                    draft_n_accepted = dna;
                     finish_reason = fr;
+                    logprobs_out = lps;
                     break;
                 }
                 StreamEvent::Error(e) => {
@@ -452,6 +606,11 @@ async fn chat_completions_handler(
             );
         }
 
+        let logprobs_val = match logprobs_out {
+            Some(lps) => json!({ "content": lps }),
+            None => Value::Null,
+        };
+
         Json(json!({
             "id": cid,
             "object": "chat.completion",
@@ -459,6 +618,7 @@ async fn chat_completions_handler(
             "choices": [{
                 "index": 0,
                 "message": msg,
+                "logprobs": logprobs_val,
                 "finish_reason": finish_reason,
             }],
             "usage": {
@@ -472,6 +632,7 @@ async fn chat_completions_handler(
                 "cache_n": cached_tokens,
                 "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
                 "predicted_n": completion_tokens,
+                "draft_n_accepted": draft_n_accepted,
                 "predicted_ms": (gen_ms * 10.0).round() / 10.0,
                 "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
                 "gen_ms": (gen_ms * 10.0).round() / 10.0,
@@ -553,6 +714,7 @@ async fn anthropic_messages_handler(
         stop_strings: req.stop_sequences.unwrap_or_default(),
         json_mode: false,
         started_in_thinking: anth_thinking,
+        logprobs_top_n: None,
         tx,
     });
     let msg_id = format!("msg_{}", req_id);
@@ -655,7 +817,14 @@ async fn anthropic_messages_handler(
                     _ = sse_tx.closed() => break,
                     maybe_ev = rx.recv() => match maybe_ev {
                         Some(ev) => ev,
-                        None => break,
+                        None => {
+                            // Scheduler dropped the sender without a terminal event: send an explicit
+                            // Anthropic error frame instead of closing the SSE stream silently.
+                            tracing::error!("Anthropic SSE stream closed without a terminal event (req {})", req_id);
+                            let err = json!({"type":"error","error":{"type":"api_error","message":"request stream closed unexpectedly"}});
+                            let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
+                            break;
+                        }
                     }
                 };
                 match ev {
@@ -809,4 +978,30 @@ pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::
     tracing::info!("Glimmer Forge HTTP/SSE server listening on http://{}", addr);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_openai_logprobs_params;
+    use serde_json::json;
+
+    #[test]
+    fn openai_logprobs_validation_matrix() {
+        assert_eq!(parse_openai_logprobs_params(None, None), Ok(None));
+        assert_eq!(parse_openai_logprobs_params(Some(&json!(null)), None), Ok(None));
+        assert_eq!(parse_openai_logprobs_params(Some(&json!(false)), None), Ok(None));
+        assert_eq!(parse_openai_logprobs_params(Some(&json!(true)), None), Ok(Some(0)));
+        assert_eq!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(0))), Ok(Some(0)));
+        assert_eq!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(20))), Ok(Some(20)));
+
+        // Reject invalid types/ranges/combinations -> 400
+        assert!(parse_openai_logprobs_params(Some(&json!("yes")), None).is_err());
+        assert!(parse_openai_logprobs_params(Some(&json!(1)), None).is_err());
+        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(21))).is_err());
+        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(-1))).is_err());
+        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(1.5))).is_err());
+        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!("5"))).is_err());
+        assert!(parse_openai_logprobs_params(None, Some(&json!(0))).is_err());
+        assert!(parse_openai_logprobs_params(Some(&json!(false)), Some(&json!(5))).is_err());
+    }
 }

@@ -6,7 +6,6 @@ pub type CudaStream = *mut c_void;
 pub type CudaEvent = *mut c_void;
 pub type CudaGraph = *mut c_void;
 pub type CudaGraphExec = *mut c_void;
-pub type CublasLtHandle = *mut c_void;
 
 pub const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 pub const CUDA_MEMCPY_DEVICE_TO_HOST: c_int = 2;
@@ -31,7 +30,6 @@ extern "C" {
     pub fn cudaStreamCreateWithFlags(stream: *mut CudaStream, flags: u32) -> c_int;
     pub fn cudaStreamDestroy(stream: CudaStream) -> c_int;
     pub fn cudaStreamSynchronize(stream: CudaStream) -> c_int;
-    pub fn cudaStreamWaitEvent(stream: CudaStream, event: CudaEvent, flags: u32) -> c_int;
     pub fn cudaEventCreateWithFlags(event: *mut CudaEvent, flags: u32) -> c_int;
     pub fn cudaEventDestroy(event: CudaEvent) -> c_int;
     pub fn cudaEventRecord(event: CudaEvent, stream: CudaStream) -> c_int;
@@ -48,7 +46,6 @@ extern "C" {
     pub fn cudaGraphDestroy(graph: CudaGraph) -> c_int;
     pub fn cudaGraphExecDestroy(exec: CudaGraphExec) -> c_int;
     pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
-    pub fn cudaGetLastError() -> c_int;
     pub fn cudaGetErrorString(err: c_int) -> *const c_char;
 }
 
@@ -97,15 +94,6 @@ impl DevBuf {
         Ok(Self { ptr, bytes: alloc_bytes })
     }
 
-    pub fn alloc_zeroed(bytes: usize) -> Result<Self> {
-        let b = Self::alloc(bytes)?;
-        cuda_check(
-            unsafe { cudaMemsetAsync(b.ptr, 0, b.bytes, ptr::null_mut()) },
-            "cudaMemsetAsync",
-        )?;
-        Ok(b)
-    }
-
     pub fn from_slice<T: bytemuck::Pod>(data: &[T]) -> Result<Self> {
         let raw = bytemuck::cast_slice::<T, u8>(data);
         let b = Self::alloc(raw.len())?;
@@ -152,6 +140,29 @@ impl DevBuf {
                 )
             },
             "cudaMemcpyAsync H2D",
+        )
+    }
+
+    pub fn copy_from_pinned_async(
+        &self,
+        pin: &PinnedBuf,
+        bytes: usize,
+        stream: CudaStream,
+    ) -> Result<()> {
+        if bytes > self.bytes || bytes > pin.bytes {
+            bail!("H2D pinned async overflow: {} > min({}, {})", bytes, self.bytes, pin.bytes);
+        }
+        cuda_check(
+            unsafe {
+                cudaMemcpyAsync(
+                    self.ptr,
+                    pin.ptr as *const c_void,
+                    bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                )
+            },
+            "cudaMemcpyAsync pinned H2D",
         )
     }
 
@@ -216,6 +227,16 @@ impl PinnedBuf {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
     }
+
+    pub fn copy_from_bytes(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > self.bytes {
+            bail!("pinned copy overflow: {} > {}", data.len(), self.bytes);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, data.len());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PinnedBuf {
@@ -247,10 +268,6 @@ impl Stream {
     pub fn sync(&self) -> Result<()> {
         cuda_check(unsafe { cudaStreamSynchronize(self.raw) }, "cudaStreamSynchronize")
     }
-
-    pub fn wait_event(&self, ev: &Event) -> Result<()> {
-        cuda_check(unsafe { cudaStreamWaitEvent(self.raw, ev.raw, 0) }, "cudaStreamWaitEvent")
-    }
 }
 
 impl Drop for Stream {
@@ -281,6 +298,10 @@ impl Event {
 
     pub fn record(&self, stream: CudaStream) -> Result<()> {
         cuda_check(unsafe { cudaEventRecord(self.raw, stream) }, "cudaEventRecord")
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        cuda_check(unsafe { cudaEventSynchronize(self.raw) }, "cudaEventSynchronize")
     }
 
     pub fn elapsed_ms(&self, end: &Event) -> Result<f32> {
@@ -323,7 +344,14 @@ impl GraphExec {
             }
             return Err(e);
         }
-        cuda_check(end_err, "cudaStreamEndCapture")?;
+        if let Err(e) = cuda_check(end_err, "cudaStreamEndCapture") {
+            if !graph.is_null() {
+                unsafe {
+                    let _ = cudaGraphDestroy(graph);
+                }
+            }
+            return Err(e);
+        }
         let mut exec: CudaGraphExec = ptr::null_mut();
         let inst_err = unsafe { cudaGraphInstantiateWithFlags(&mut exec, graph, 0) };
         unsafe { let _ = cudaGraphDestroy(graph); }
