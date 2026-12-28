@@ -678,8 +678,9 @@ mod tests {
             params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
             stop_strings: Vec::new(), json_guard: FastJsonGuard::new(false), suffix: None,
             planner: HybridDraftPlanner::new(1), gov: SpecGovernor::default(), tx,
-            t_submit: Instant::now(), prefill_start: Instant::now(), return_progress: false,
-            t_first_tok: None, seen_thinking_switch: false, started_in_thinking: true,
+            t_submit: Instant::now(), t_admit: Instant::now(), prefill_start: Instant::now(),
+            return_progress: false, t_first_tok: None, spec_steps: 0, spec_accepted: 0,
+            spec_draft: 0, spec_draft_acc: 0, seen_thinking_switch: false, started_in_thinking: true,
             stopped_by_emit: false, errored: false, first_emitted: false,
         };
         note_packed_taps(&mut seq, None, 0);
