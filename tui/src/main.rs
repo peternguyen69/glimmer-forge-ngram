@@ -84,7 +84,8 @@ fn parse_args_from(args: Vec<String>) -> Config {
         let mut skip_next = false;
         let known_value_flag = matches!(a.as_str(), "--exe" | "--port" | "--url" | "--gpu" | "--min-decode" | "--min-prefill" | "--log-lines"
             | "--model" | "--draft" | "--mmproj" | "--max-ctx" | "--max-slots" | "--max-batch"
-            | "--lora" | "--lora-scaled" | "--lora-scale");
+            | "--lora" | "--lora-scaled" | "--lora-scale"
+            | "--adapter" | "--engram-tables" | "--engram-graft-alpha");
         match a.as_str() {
             "--" => passthrough = true,
             "--exe" => set_next(&mut c, &|c, v| c.exe = v.to_string()),
@@ -104,7 +105,8 @@ fn parse_args_from(args: Vec<String>) -> Config {
             "--max-batch" => set_next(&mut c, &|c, v| c.max_batch = Some(v.to_string())),
             // Top-level glimmer-forge flags: forwarded BEFORE `serve`,
             // unlike extra_args which land after it.
-            "--lora" | "--lora-scaled" | "--lora-scale" => {
+            "--lora" | "--lora-scaled" | "--lora-scale"
+            | "--adapter" | "--engram-tables" | "--engram-graft-alpha" => {
                 c.top_args.push(a.clone());
                 set_next(&mut c, &|c, v| c.top_args.push(v.to_string()));
             }
@@ -112,7 +114,8 @@ fn parse_args_from(args: Vec<String>) -> Config {
                 // Serve-only flags pass through: --host/--draft-slots take a
                 // value, --flag=value is self-contained, bare positionals
                 // (e.g. a stray "serve") are dropped — spawn adds it.
-                if a.starts_with("--lora=") || a.starts_with("--lora-scaled=") || a.starts_with("--lora-scale=") {
+                if a.starts_with("--lora=") || a.starts_with("--lora-scaled=") || a.starts_with("--lora-scale=")
+                    || a.starts_with("--adapter=") || a.starts_with("--engram-tables=") || a.starts_with("--engram-graft-alpha=") {
                     c.top_args.push(a);
                 } else if a.starts_with("--") && !a.contains('=') && matches!(a.as_str(), "--host" | "--draft-slots") {
                     c.extra_args.push(a);

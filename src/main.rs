@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod cuda;
 mod dflash;
+mod engram;
 mod engine;
 mod ffi;
 mod gguf;
@@ -49,6 +50,17 @@ struct Cli {
 
     #[arg(long)]
     lora_scaled: Vec<String>,
+
+    /// Layer-1 Engram graft adapter safetensors (e.g. muse_engram_l1_graft_v3.safetensors)
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+
+    /// Directory holding engram-L1.json + donor tokenizer.json + Layer-1 shard
+    #[arg(long)]
+    engram_tables: Option<PathBuf>,
+
+    #[arg(long, default_value_t = 1.0)]
+    engram_graft_alpha: f32,
 
     #[arg(long, default_value_t = 131072)]
     max_ctx: usize,
@@ -196,6 +208,25 @@ fn main() -> Result<()> {
     let mut eng = GlimmerEngine::new_with_lora(
         backend, lora, cli.max_ctx, cli.max_slots, cli.max_batch, cli.swa_kv_type,
     )?;
+    if let Some(adapter) = &cli.adapter {
+        if !adapter.exists() {
+            bail!("--adapter not found: {}", adapter.display());
+        }
+        let tables = cli.engram_tables.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("--engram-tables is required with --adapter")
+        })?;
+        if matches!(eng.backend, ModelBackend::MixedIq(_)) {
+            bail!("--adapter (Engram graft) is supported for Profile 1 (Q4TC) only; incompatible with Profile 2 (MixedIq)");
+        }
+        let graft = engram::EngramGraft::load(adapter, tables, cli.engram_graft_alpha, &tok)?;
+        tracing::info!(
+            "engram: Layer-1 graft loaded from {} (tables {}, alpha {:.2})",
+            adapter.display(),
+            tables.display(),
+            cli.engram_graft_alpha
+        );
+        eng.scratch.set_engram(graft)?;
+    }
     // Clone the paths the Serve runner needs before `cli.cmd` is moved by the match.
     let serve_draft = cli.draft.clone();
     let serve_mmproj = cli.mmproj.clone();

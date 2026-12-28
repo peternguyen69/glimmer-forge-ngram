@@ -17,13 +17,14 @@ const _: () = assert!(std::mem::offset_of!(TokenMeta, tree_mask) == 24);
 
 mod attn;
 mod dflash;
+mod engram;
 mod gemm;
 mod iq;
 mod kernels;
 mod vision;
-
 pub use attn::*;
 pub use dflash::*;
+pub use engram::*;
 pub use gemm::*;
 pub use iq::*;
 pub use kernels::*;

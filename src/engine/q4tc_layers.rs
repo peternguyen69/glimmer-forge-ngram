@@ -12,6 +12,9 @@ impl GlimmerEngine {
         unsafe {
         for il in 0..ctx.cfg.n_layer {
 
+                if il == 1 {
+                    self.scratch.engram_apply(self.scratch.residual.ptr, ctx.m, self.stream.raw);
+                }
                 let layer = &ctx.weights.layers[il];
                 if ctx.use_w8a8 {
                     glimmer_w8a8_quant_act(

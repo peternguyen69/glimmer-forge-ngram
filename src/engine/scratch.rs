@@ -69,6 +69,11 @@ pub struct ScratchArena {
     pub w8a8_x_scale: Option<DevBuf>,   // max_batch * 4 B
     pub w8a8_c_i32: Option<DevBuf>,     // 84 MiB tiled int32 accum
     pub w8a8_c_budget: usize,
+    // Layer-1 Engram graft (optional; see src/engram.rs). Staging is
+    // [max_batch, 6144] f32 rows, host-filled by `engram_prep`.
+    pub engram: Option<std::sync::Mutex<crate::engram::EngramGraft>>,
+    pub engram_e_pin: Option<PinnedBuf>,
+    pub engram_e_dev: Option<DevBuf>,
 }
 
 impl ScratchArena {
@@ -146,6 +151,9 @@ impl ScratchArena {
             w8a8_x_scale: None,
             w8a8_c_i32: None,
             w8a8_c_budget: 0,
+            engram: None,
+            engram_e_pin: None,
+            engram_e_dev: None,
         };
         let mut arena = arena;
         // Custom Q4TC prefill beats W8A8 on sm_86; Profile 2 (MixedIq) auto-enables WHT-256 W8A8
@@ -242,6 +250,53 @@ impl ScratchArena {
         b.ptr as *const i32
     }
 
+    pub fn set_engram(&mut self, graft: crate::engram::EngramGraft) -> Result<()> {
+        self.engram_e_pin = Some(PinnedBuf::alloc(self.max_batch * crate::engram::D_ENGRAM * 4)?);
+        self.engram_e_dev = Some(DevBuf::alloc(self.max_batch * crate::engram::D_ENGRAM * 4)?);
+        self.engram = Some(std::sync::Mutex::new(graft));
+        Ok(())
+    }
+
+    /// Feed one forward's token batch into the graft's per-slot bridges.
+    pub fn engram_observe(&self, tokens: &[u8], meta: &[u8]) {
+        let Some(g) = &self.engram else { return };
+        let n = tokens.len() / 4;
+        let toks: Vec<i32> = tokens
+            .chunks_exact(4)
+            .take(n)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let metas: &[TokenMeta] = if meta.len() >= 32 {
+            unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const TokenMeta, meta.len() / 32) }
+        } else {
+            &[]
+        };
+        g.lock().unwrap().observe(&toks, metas);
+    }
+
+    /// Gather observed positions' table rows into the staging pin buffer
+    /// and upload it; called once per forward before the layer loop.
+    pub fn engram_prep(&self, m: usize, stream: *mut c_void) -> Result<()> {
+        let (Some(g), Some(pin), Some(dev)) = (&self.engram, &self.engram_e_pin, &self.engram_e_dev)
+        else {
+            return Ok(());
+        };
+        {
+            let mut g = g.lock().unwrap();
+            g.prep(pin)?;
+            dev.copy_from_pinned_async(pin, m * crate::engram::D_ENGRAM * 4, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Launch the graft kernel at the top of layer 1; no-op without a graft.
+    pub fn engram_apply(&self, residual: *mut c_void, m: usize, stream: *mut c_void) {
+        let (Some(g), Some(dev)) = (&self.engram, &self.engram_e_dev) else {
+            return;
+        };
+        g.lock().unwrap().apply(residual, stream, m, dev);
+    }
+
     pub fn stage_inputs_async(
         &mut self,
         slot: u8,
@@ -250,6 +305,7 @@ impl ScratchArena {
         page_tbl: &[u8],
         stream: *mut c_void,
     ) -> Result<()> {
+        self.engram_observe(tokens, meta);
         if slot == 0 {
             self.tokens_pin.copy_from_bytes(tokens)?;
             self.meta_pin.copy_from_bytes(meta)?;
