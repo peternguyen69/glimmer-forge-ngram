@@ -19,9 +19,16 @@ use rustc_hash::FxHashMap;
 use safetensors::SafeTensors;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer as HfTokenizer;
+
+/// Offset read on both platforms (the Python reader uses `os.pread`).
+fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return file.seek_read(buf, offset);
+    #[cfg(unix)]
+    return file.read_exact_at(buf, offset);
+}
 
 pub const D_HIDDEN: usize = 6656;
 pub const D_ENGRAM: usize = 6144;
@@ -186,8 +193,8 @@ impl TableReader {
         }
         let mut w = [0u8; 256];
         let mut s = [0u8; 8];
-        self.file.read_exact_at(&mut w, self.w_off + id as u64 * 256).expect("engram row weight read");
-        self.file.read_exact_at(&mut s, self.s_off + id as u64 * 8).expect("engram row scale read");
+        read_at_exact(&self.file, &mut w, self.w_off + id as u64 * 256).expect("engram row weight read");
+        read_at_exact(&self.file, &mut s, self.s_off + id as u64 * 8).expect("engram row scale read");
         let mut v = Vec::with_capacity(256);
         for (chunk, &scale) in w.chunks_exact(32).zip(s.iter()) {
             let sc = self.e8[scale as usize];
@@ -280,7 +287,7 @@ impl EngramGraft {
         debug_assert_eq!(norm_h.len(), D_HIDDEN);
         debug_assert_eq!(norm_k.len(), D_HIDDEN);
 
-        let mut upload = |bytes: &[u8]| -> Result<DevBuf> {
+        let upload = |bytes: &[u8]| -> Result<DevBuf> {
             let mut pin = PinnedBuf::alloc(bytes.len())?;
             pin.copy_from_bytes(bytes)?;
             let dev = DevBuf::alloc(bytes.len())?;
@@ -416,7 +423,7 @@ impl EngramGraft {
             blocked = blocked || past || src == -1;
             tok[s] = if blocked { self.pad } else { src };
         }
-        let mask: u64 = (1 << 64) - 1;
+        let mask: u64 = u64::MAX;
         let mut rolling = (tok[0] as u64).wrapping_mul(self.mult[0]) & mask;
         let mut out = [0u32; N_ROWS_PER_POS];
         for i in 1..4 {
