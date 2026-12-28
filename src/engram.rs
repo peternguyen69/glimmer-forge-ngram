@@ -14,7 +14,7 @@
 use crate::cuda::{DevBuf, PinnedBuf};
 use crate::ffi::TokenMeta;
 use crate::tokenizer::Tokenizer;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rustc_hash::FxHashMap;
 use safetensors::SafeTensors;
 use std::collections::VecDeque;
@@ -282,18 +282,18 @@ impl EngramGraft {
         alpha: f32,
         recipient: &Tokenizer,
     ) -> Result<Self> {
-        let bytes = std::fs::read(adapter)?;
-        let st = SafeTensors::deserialize(&bytes)?;
+        let bytes = std::fs::read(adapter).with_context(|| format!("engram: read adapter {}", adapter.display()))?;
+        let st = SafeTensors::deserialize(&bytes).context("engram: parse adapter safetensors")?;
         let norm_e = read_f32_tensor(&st, "layer1.engram_graft.norm_e.weight")?;
         let norm_h = read_f32_tensor(&st, "layer1.engram_graft.norm_h.weight")?;
         let norm_k = read_f32_tensor(&st, "layer1.engram_graft.norm_k.weight")?;
         let gate_bias = read_f32_tensor(&st, "layer1.engram_graft.gate_bias")?[0];
         let gamma = read_f32_tensor(&st, "layer1.engram_graft.gamma")?[0];
-        let mut f = std::fs::File::open(adapter)?;
+        let mut f = std::fs::File::open(adapter).with_context(|| format!("engram: reopen adapter {}", adapter.display()))?;
         let mut hlen = [0u8; 8];
-        std::io::Read::read_exact(&mut f, &mut hlen)?;
+        std::io::Read::read_exact(&mut f, &mut hlen).context("engram: read adapter header length")?;
         let mut hdr = vec![0u8; u64::from_le_bytes(hlen) as usize];
-        std::io::Read::read_exact(&mut f, &mut hdr)?;
+        std::io::Read::read_exact(&mut f, &mut hdr).context("engram: read adapter header")?;
         let tau: f32 = serde_json::from_slice::<serde_json::Value>(&hdr)
             .ok()
             .and_then(|v| v.get("__metadata__").cloned())
@@ -305,23 +305,23 @@ impl EngramGraft {
         debug_assert_eq!(norm_k.len(), D_HIDDEN);
 
         let upload = |bytes: &[u8]| -> Result<DevBuf> {
-            let mut pin = PinnedBuf::alloc(bytes.len())?;
+            let mut pin = PinnedBuf::alloc(bytes.len()).context("engram: cudaMallocHost staging")?;
             pin.copy_from_bytes(bytes)?;
-            let dev = DevBuf::alloc(bytes.len())?;
+            let dev = DevBuf::alloc(bytes.len()).context("engram: cudaMalloc projection")?;
             dev.copy_from_pinned_async(&pin, bytes.len(), std::ptr::null_mut())?;
             Ok(dev)
         };
-        let w_val = upload(&read_bf16_bytes(&st, "layer1.engram_graft.w_val.weight")?)?;
-        let w_key = upload(&read_bf16_bytes(&st, "layer1.engram_graft.w_key.weight")?)?;
-        let norm_e_dev = DevBuf::from_slice(&norm_e)?;
-        let norm_h_dev = DevBuf::from_slice(&norm_h)?;
-        let norm_k_dev = DevBuf::from_slice(&norm_k)?;
+        let w_val = upload(&read_bf16_bytes(&st, "layer1.engram_graft.w_val.weight")?).context("engram: upload w_val")?;
+        let w_key = upload(&read_bf16_bytes(&st, "layer1.engram_graft.w_key.weight")?).context("engram: upload w_key")?;
+        let norm_e_dev = DevBuf::from_slice(&norm_e).context("engram: upload norm_e")?;
+        let norm_h_dev = DevBuf::from_slice(&norm_h).context("engram: upload norm_h")?;
+        let norm_k_dev = DevBuf::from_slice(&norm_k).context("engram: upload norm_k")?;
 
         let cfg_path = [tables_dir.join("engram-L1.json"), tables_dir.join("engram.json")]
             .into_iter()
             .find(|p| p.exists())
             .ok_or_else(|| anyhow::anyhow!("engram-L1.json / engram.json not found in {tables_dir:?}"))?;
-        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).with_context(|| format!("engram: read manifest {}", cfg_path.display()))?).context("engram: parse manifest JSON")?;
         let primes: Vec<i64> = cfg["primes"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("engram manifest: missing primes"))?
@@ -383,7 +383,7 @@ impl EngramGraft {
             }
         }
         let st_path = st_path.ok_or_else(|| anyhow::anyhow!("Layer-1 Engram safetensors not found under {tables_dir:?}"))?;
-        let reader = TableReader::open(&st_path)?;
+        let reader = TableReader::open(&st_path).with_context(|| format!("engram: open table {}", st_path.display()))?;
 
         Ok(Self {
             alpha,

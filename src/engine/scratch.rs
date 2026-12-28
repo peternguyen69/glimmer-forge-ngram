@@ -3,7 +3,7 @@
 
 use crate::cuda::{vram_info, DevBuf, PinnedBuf};
 use crate::ffi::TokenMeta;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
 
 use super::MAX_TOPK;
@@ -251,8 +251,8 @@ impl ScratchArena {
     }
 
     pub fn set_engram(&mut self, graft: crate::engram::EngramGraft) -> Result<()> {
-        self.engram_e_pin = Some(PinnedBuf::alloc(self.max_batch * crate::engram::D_ENGRAM * 4)?);
-        self.engram_e_dev = Some(DevBuf::alloc(self.max_batch * crate::engram::D_ENGRAM * 4)?);
+        self.engram_e_pin = Some(PinnedBuf::alloc(self.max_batch * crate::engram::D_ENGRAM * 4).context("engram: cudaMallocHost e staging")?);
+        self.engram_e_dev = Some(DevBuf::alloc(self.max_batch * crate::engram::D_ENGRAM * 4).context("engram: cudaMalloc e device")?);
         self.engram = Some(std::sync::Mutex::new(graft));
         Ok(())
     }
