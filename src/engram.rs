@@ -27,7 +27,18 @@ fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
-        return file.seek_read(buf, offset);
+        let mut done = 0;
+        while done < buf.len() {
+            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short read in engram row",
+                ));
+            }
+            done += n;
+        }
+        return Ok(());
     }
     #[cfg(unix)]
     {
