@@ -282,6 +282,43 @@ impl EngramGraft {
         alpha: f32,
         recipient: &Tokenizer,
     ) -> Result<Self> {
+        // Header-first guard: never fs::read a multi-GB file (e.g. a model
+        // shard mistaken for the graft) into RAM before checking it is the
+        // graft adapter at all.
+        {
+            let mut f = std::fs::File::open(adapter)
+                .with_context(|| format!("engram: open adapter {}", adapter.display()))?;
+            let mut hlen = [0u8; 8];
+            std::io::Read::read_exact(&mut f, &mut hlen)
+                .context("engram: read adapter header length")?;
+            let hlen = u64::from_le_bytes(hlen) as usize;
+            let mut hdr = vec![0u8; hlen];
+            std::io::Read::read_exact(&mut f, &mut hdr)
+                .context("engram: read adapter header")?;
+            let hdr: serde_json::Value = serde_json::from_slice(&hdr)
+                .context("engram: parse adapter header JSON")?;
+            const REQUIRED: [&str; 7] = [
+                "layer1.engram_graft.norm_e.weight",
+                "layer1.engram_graft.norm_h.weight",
+                "layer1.engram_graft.norm_k.weight",
+                "layer1.engram_graft.gate_bias",
+                "layer1.engram_graft.gamma",
+                "layer1.engram_graft.w_val.weight",
+                "layer1.engram_graft.w_key.weight",
+            ];
+            let missing: Vec<&str> = REQUIRED
+                .into_iter()
+                .filter(|k| !hdr.as_object().is_some_and(|o| o.contains_key(*k)))
+                .collect();
+            if !missing.is_empty() {
+                bail!(
+                    "--adapter {} is not a Muse-Glimmer Engram L1 graft (missing {}); \
+                     expected muse_engram_l1_graft_v3.safetensors, not a model shard",
+                    adapter.display(),
+                    missing.join(", ")
+                );
+            }
+        }
         let bytes = std::fs::read(adapter).with_context(|| format!("engram: read adapter {}", adapter.display()))?;
         let st = SafeTensors::deserialize(&bytes).context("engram: parse adapter safetensors")?;
         let norm_e = read_f32_tensor(&st, "layer1.engram_graft.norm_e.weight")?;
