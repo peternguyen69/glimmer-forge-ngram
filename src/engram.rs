@@ -27,7 +27,10 @@ fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
     #[cfg(windows)]
     return file.seek_read(buf, offset);
     #[cfg(unix)]
-    return file.read_exact_at(buf, offset);
+    {
+        use std::os::unix::fs::FileExt;
+        return file.read_exact_at(buf, offset);
+    }
 }
 
 pub const D_HIDDEN: usize = 6656;
