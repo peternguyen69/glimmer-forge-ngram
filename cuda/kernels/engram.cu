@@ -26,7 +26,7 @@ extern "C" __global__ void glimmer_engram_graft_kernel(
     if (t >= m) return;
 
     const float* e = e_rows + (size_t)t * 6144;
-    const half* h = residual + (size_t)t * 6656;
+    half* h = residual + (size_t)t * 6656;
 
     // 1. RMSNorm(e, norm_e) into shared e_n.
     __shared__ float sh_e_ss; // block-reduce accumulator
@@ -129,7 +129,7 @@ extern "C" void glimmer_engram_graft(
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(glimmer_engram_graft_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemory, (6144 + 6656 + 6656) * 4);
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (6144 + 6656 + 6656) * 4);
         configured = true;
     }
     glimmer_engram_graft_kernel<<<m, 256, (6144 + 6656 + 6656) * 4, (cudaStream_t)stream>>>(
