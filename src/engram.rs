@@ -25,7 +25,10 @@ use tokenizers::Tokenizer as HfTokenizer;
 /// Offset read on both platforms (the Python reader uses `os.pread`).
 fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(windows)]
-    return file.seek_read(buf, offset);
+    {
+        use std::os::windows::fs::FileExt;
+        return file.seek_read(buf, offset);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
