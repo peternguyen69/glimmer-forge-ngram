@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.5)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    env:
+      GLIMMER_CUDA_ARCH: sm_86
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install CUDA Toolkit 13.1 (compiler + runtime subpackages)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.1.0'
+          method: 'network'
+          sub-packages: '["nvcc","crt","nvvm","thrust","cudart","cublas","cublas_dev","nvml_dev"]'
+
+      - name: Verify CUDA 13.1 subpackages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:CUDA_PATH
+          if (-not $root) { throw 'CUDA_PATH is not set' }
+          foreach ($rel in @(
+            'bin\nvcc.exe',
+            'include\crt\host_config.h',
+            'include\nvml.h',
+            'nvvm\bin\cicc.exe',
+            'nvvm\libdevice\libdevice.10.bc',
+            'include\cccl\cub\block\block_scan.cuh',
+            'lib\x64\cublas.lib',
+            'lib\x64\cublasLt.lib',
+            'lib\x64\cudart.lib',
+            'lib\x64\cuda.lib',
+            'lib\x64\nvml.lib'
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $root $rel))) {
+              throw "CUDA 13.1 subpackage component missing: $rel"
+            }
+          }
+          $dllDir = Join-Path $root 'bin\x64'
+          if (-not (Test-Path -LiteralPath $dllDir)) { $dllDir = Join-Path $root 'bin' }
+          foreach ($dll in @('cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $dllDir $dll))) {
+              throw "CUDA 13.1 runtime DLL missing after install: $dll"
+            }
+          }
+          nvcc --version
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up MSVC 2022 Developer Environment
+        uses: ./.github/actions/msvc-env
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          where.exe cl lib nvcc
+          nvcc --version
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package archive and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if (-not $tag -or $tag -eq "main") { $tag = "manual" }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          if (-not (Test-Path -LiteralPath 'target/release/glimmer-forge.exe')) {
+            throw 'target/release/glimmer-forge.exe not found'
+          }
+          $stage = "dist/glimmer-forge-$tag-win-x64-sm86"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/glimmer-forge.exe $stage/
+          Copy-Item LICENSE, NOTICE, README.md $stage/
+
+          # Package CUDA 13.1 runtime DLLs imported directly or transitively by glimmer-forge.exe
+          # into a separate optional zip so users with CUDA 13.1 (or a prior download) only fetch
+          # the ~11 MB slim Forge archive on each release.
+          $dllStage = "dist/cuda131-runtime-dlls-win-x64"
+          New-Item -ItemType Directory -Force -Path $dllStage | Out-Null
+          $cudaBin = Join-Path $env:CUDA_PATH 'bin\x64'
+          if (-not (Test-Path -LiteralPath $cudaBin)) { $cudaBin = Join-Path $env:CUDA_PATH 'bin' }
+          foreach ($dll in @('cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll')) {
+            $src = Join-Path $cudaBin $dll
+            if (-not (Test-Path -LiteralPath $src)) {
+              throw "Required CUDA 13.1 runtime DLL not found: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination $dllStage/
+          }
+
+          & python -I scripts/verify_release_assets.py $stage $dllStage
+          if ($LASTEXITCODE -ne 0) { throw 'Release import verification failed' }
+
+          $staged = Get-ChildItem -LiteralPath $stage -File | Sort-Object Name
+          Write-Host "Staged slim archive ($($staged.Count) files):"
+          $staged | ForEach-Object { Write-Host ("  {0,-32} {1,12:N0} B" -f $_.Name, $_.Length) }
+
+          $dllStaged = Get-ChildItem -LiteralPath $dllStage -File | Sort-Object Name
+          Write-Host "Staged CUDA 13.1 runtime pack ($($dllStaged.Count) files):"
+          $dllStaged | ForEach-Object { Write-Host ("  {0,-32} {1,12:N0} B" -f $_.Name, $_.Length) }
+
+          $zip = "dist/glimmer-forge-$tag-win-x64-sm86.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $zipSize = (Get-Item -LiteralPath $zip).Length
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+
+          $dllZip = "dist/cuda131-runtime-dlls-win-x64.zip"
+          Compress-Archive -Path "$dllStage/*" -DestinationPath $dllZip -Force
+          $dllZipSize = (Get-Item -LiteralPath $dllZip).Length
+          $dllHash = (Get-FileHash -Algorithm SHA256 $dllZip).Hash.ToLowerInvariant()
+
+          @(
+            "$hash  $(Split-Path -Leaf $zip)"
+            "$dllHash  $(Split-Path -Leaf $dllZip)"
+          ) | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Write-Host "Slim archive: $zip ($zipSize B) SHA-256: $hash"
+          Write-Host "CUDA runtime: $dllZip ($dllZipSize B) SHA-256: $dllHash"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

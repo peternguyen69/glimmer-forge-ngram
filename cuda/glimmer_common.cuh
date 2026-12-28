@@ -42,10 +42,57 @@ static constexpr int GL_SWA_WINDOW  = 2048;
 //       For 2048 window (+64 headroom = 33 pages) per slot: 33 * 39 * 34,816 = 44.8 MiB/slot!
 static constexpr int KV_GLOBAL_PAGE = 128;
 static constexpr int KV_SWA_PAGE    = 64;
-static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 8192 + 8192 + 2048 + 2048
+static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 2 * 10,240 B contiguous 64-key tiles
 static constexpr int KV_GLOBAL_LAYER_BYTES = 2 * KV_GLOBAL_HEAD_BYTES; // 40,960
+// Contiguous 64-key tile layout (T4_B) within each 128-key global KV head page:
+//   Tile t (0 or 1) at base + t * 10240:
+//     K_qs: +0     (64 * 64 B = 4096 B)
+//     V_qs: +4096  (64 * 64 B = 4096 B)
+//     K_dm: +8192  (64 * 16 B = 1024 B)
+//     V_dm: +9216  (64 * 16 B = 1024 B)
+// Identical 20,480 B/head/page (zero extra VRAM), 1 contiguous DRAM burst per 64-key tile.
+static constexpr int KV_GLOBAL_TILE_KEYS  = 64;
+static constexpr int KV_GLOBAL_TILE_BYTES = 10240;
+static constexpr int KV_GLOBAL_T_KQS_OFF  = 0;
+static constexpr int KV_GLOBAL_T_VQS_OFF  = 4096;
+static constexpr int KV_GLOBAL_T_KDM_OFF  = 8192;
+static constexpr int KV_GLOBAL_T_VDM_OFF  = 9216;
+__host__ __device__ __forceinline__ size_t global_kv_tile_off(int off_in_page) {
+    return (size_t)(off_in_page >> 6) * KV_GLOBAL_TILE_BYTES;
+}
+
+// Global Q4_1 scale/min word packing (stored in K_dm/V_dm uint32_t[4] per key/head):
+//   bits [12:0]  = m   (uint13: round(d * 256 / S))
+//   bits [15:13] = sb  (3 bits of exact 12-bit up5 IEEE float S across g=0..3)
+//   bits [31:16] = c_u (uint16: round(vmin * 256 / S) + 32896 in [384, 65408], zero carry/borrow!)
+// Enables 4-MAD integer widening directly into INT8 TC SMEM with ZERO FP32 dm->mc conversion.
+__device__ __forceinline__ float global_kv_rec_scale_u4(uint4 r) {
+    const uint32_t s = ((r.x >> 13) & 7u) | (((r.y >> 13) & 7u) << 3)
+                     | (((r.z >> 13) & 7u) << 6) | (((r.w >> 13) & 7u) << 9);
+    return __uint_as_float(s << 19);
+}
+
+__device__ __forceinline__ float2 global_kv_decode_dm(uint32_t r, float S_over_256) {
+    return make_float2(
+        (float)(r & 0x1fffu) * S_over_256,
+        ((float)(r >> 16) - 32896.0f) * S_over_256
+    );
+}
 static constexpr int KV_SWA_HEAD_BYTES    = 17408; // 8192 + 8192 + 512 + 512
 static constexpr int KV_SWA_LAYER_BYTES   = 2 * KV_SWA_HEAD_BYTES; // 34,816
+// Q4_1 SWA (64-token page, global-pool packing): per K or V plane, the
+// qs rows come FIRST and the half2(d, m) dm array follows immediately:
+//   qs: 64 * 64 B = 4096 B, dm: 64 * 4 * 4 B = 1024 B -> 5120 B/plane.
+// So within a plane, dm is at +KV_SWA_Q4_1_QS_BYTES (4096), and the V
+// plane's dm is at +KV_SWA_Q4_1_PLANE_BYTES + KV_SWA_Q4_1_QS_BYTES
+// (9216) -- NOT at +8192, which would land inside the V qs rows
+// (5120..9215) and race with them. Per head = K plane + V plane =
+// 10,240 B; per layer = 2 heads = 20,480 B (320 B/layer/token). A
+// 10,240 B/layer figure would omit the V plane.
+static constexpr int KV_SWA_Q4_1_QS_BYTES    = 4096;  // 64 tokens * 64 B qs
+static constexpr int KV_SWA_Q4_1_PLANE_BYTES = 5120;  // 4096 + 1024
+static constexpr int KV_SWA_Q4_1_HEAD_BYTES   = 10240; // 2 * 5120
+static constexpr int KV_SWA_Q4_1_LAYER_BYTES  = 20480; // 2 * 10240
 
 // Activation Q8G256 buffer layout (device pointers passed together):
 //   M_pad = ((M + 7) / 8) * 8, n_tok_tiles = M_pad / 8
@@ -92,6 +139,33 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 
 __device__ __forceinline__ int8_t clamp_s8(int v) {
     return (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+}
+
+// Q4_1 token store, mirroring the global-pool quant loop: one warp owns one
+// K or V tensor (src_arr[128] in shared memory), lane `l` handles dim 32*g+l
+// for each of the 4 groups of 32. Writes 64-byte qs rows (off*64) and the
+// half2(d, m) dm entry for the token's page position.
+__device__ __forceinline__ void quant_store_q4_1_token(
+    const float* __restrict__ src_arr, uint8_t* __restrict__ dst_qs,
+    half2* __restrict__ dst_dm, int off_in_page, int l
+) {
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float val = src_arr[g * 32 + l];
+        float vmax = warp_reduce_max(val);
+        float vmin = -warp_reduce_max(-val);
+        float d = (vmax - vmin) * (1.0f / 15.0f);
+        float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rn((val - vmin) * inv_d);
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+        if (l < 16) {
+            dst_qs[off_in_page * 64 + g * 16 + l] = (uint8_t)(q | (q_hi << 4));
+        }
+        if (l == 0) {
+            dst_dm[off_in_page * 4 + g] = __floats2half2_rn(d, vmin);
+        }
+    }
 }
 
 // Precomputed pow(500000.0, -(2*tid)/128.0) / (2*pi) in FP64 -> 100% exact RoPE through 1M+ ctx at 0.05 ms!
@@ -262,8 +336,8 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
     const int c  = lane & 3;
     if (M == 1) {
         xq[(size_t)g * 32 + c * 8 + kc] = make_uint2(b0, b1);
-    } else if (M >= 128) {
-        // QE prefill layout: uint4 [g][nt][4 k4][32 mma_lanes], lane holds two k32 B fragments
+    } else {
+        // QE uint4 layout (all M >= 2): uint4 [g][nt][4 k4][32 mma_lanes], lane holds two k32 B fragments
         const uint32_t o0 = __shfl_xor_sync(0xffffffffu, b0, 4);
         const uint32_t o1 = __shfl_xor_sync(0xffffffffu, b1, 4);
         if ((kc & 1) == 0) {
@@ -273,11 +347,6 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
             reinterpret_cast<uint4*>(xq)[(((size_t)g * total_nt + nt) * 4 + (kc >> 1)) * 32 + mma_lane] =
                 make_uint4(b0, b1, o0, o1);
         }
-    } else {
-        const int nt = t >> 3;
-        const int r  = t & 7;
-        const int mma_lane = (r << 2) | c;
-        xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(b0, b1);
     }
 
     int s = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
@@ -302,7 +371,7 @@ __device__ __forceinline__ void zero_tail_token_qe(
     const int mma_lane = (r << 2) | c;
     for (int g = warp; g < n_groups; g += (blockDim.x >> 5)) {
         if (lane == 0) xs[(size_t)g * m_pad + t] = 0.0f;
-        if (M >= 128) {
+        if (M >= 2) {
             if (lane < 16) {
                 const int k4 = lane >> 2, c2 = lane & 3;
                 const int ml = (r << 2) | c2;

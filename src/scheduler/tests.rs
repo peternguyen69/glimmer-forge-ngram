@@ -1,0 +1,436 @@
+//! Scheduler unit tests (split from `mod.rs` to keep every file `<= 600` lines).
+
+use super::admission::decode_reserve_pages;
+use super::asymmetric_interleave_plan;
+use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated};
+use super::prefill::prefill_boundary_cap;
+use super::state::{ActiveSeq, StreamEvent};
+use crate::chat::FastJsonGuard;
+use crate::planner::HybridDraftPlanner;
+use crate::spec::{SampleParams, SpecGovernor};
+use crate::tokenizer::Tokenizer;
+use crate::vision::EncodedImage;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedReceiver<StreamEvent>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let prompt_len = prompt_tokens.len();
+    let seq = ActiveSeq {
+        req_id: 1,
+        swa_slot: 0,
+        dflash_slot: None,
+        df_ring_start: 0,
+        df_taps_seeded: 0,
+        df_wait_steps: 0,
+        df_tenure_steps: 0,
+        df_ema: 2.5,
+        hidraft_enabled: false,
+        hidraft_base: None,
+        hidraft_tail: Vec::new(),
+        hidraft_pending_bytes: 0,
+        hidraft_pending_off: 0,
+        hidraft_staged_len: 0,
+        hidraft_planned_pages: Vec::new(),
+        hidraft_far_staged: false,
+        turn_ckpt_saved: false,
+        page_tbl: Vec::new(),
+        prompt_tokens,
+        vis_images: Vec::new(),
+        prompt_len,
+        cached_len: 0,
+        pos,
+        prefill_done: false,
+        anchor: 0,
+        gen_tokens: Vec::new(),
+        decode_steps: 0,
+        logprobs_top_n: Some(1),
+        logprobs: Vec::new(),
+        history: Vec::new(),
+        gen_text: String::new(),
+        utf8_pending: Vec::new(),
+        max_tokens: 4,
+        params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
+        stop_strings: Vec::new(),
+        json_guard: FastJsonGuard::new(false),
+        suffix: None,
+        planner: HybridDraftPlanner::new(1),
+        gov: SpecGovernor::default(),
+        tx,
+        t_submit: Instant::now(),
+        t_admit: Instant::now(),
+        prefill_start: Instant::now(),
+        return_progress: false,
+        t_first_tok: None,
+        spec_steps: 0,
+        spec_accepted: 0,
+        spec_draft: 0,
+        spec_draft_acc: 0,
+        seen_thinking_switch: false,
+        started_in_thinking: true,
+        stopped_by_emit: false,
+        errored: false,
+        first_emitted: false,
+    };
+    (seq, rx)
+}
+
+#[test]
+fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
+    let eot = 999u32;
+    let mut toks = vec![10u32; 1200];
+    toks[700] = eot;
+    let (seq, _rx) = test_seq(toks.clone(), 680);
+    let pb = prefill_boundary_cap(&seq, 64, eot);
+    // (700 + 1) / 16 * 16 = 688 -> cap = 688 - 680 = 8.
+    assert_eq!(pb.cap, 8);
+    assert!(pb.is_boundary);
+    assert!(!pb.is_turn_ckpt);
+
+    // At turn_ckpt = (1200 - 1) / 16 * 16 = 1184: flags save_turn_ckpt_now.
+    let (seq_tc, _rx2) = test_seq(toks.clone(), 1184);
+    let pb_tc = prefill_boundary_cap(&seq_tc, 64, eot);
+    assert!(pb_tc.save_turn_ckpt_now);
+    assert_eq!(pb_tc.cap, 16);
+
+    // Generation header after the last message, with the real 6-token
+    // header (`< |eot|>` at 1184, then 5 header tokens): checkpoint at
+    // 1168, not (1190 - 1) / 16 * 16 = 1184.
+    let mut toks_hdr = vec![10u32; 1190];
+    toks_hdr[1184] = eot;
+    toks_hdr[1185..].copy_from_slice(&[1, 2, 3, 4, 5]);
+    let (seq_h, _rx4) = test_seq(toks_hdr.clone(), 1130);
+    let pb_h = prefill_boundary_cap(&seq_h, 64, eot);
+    assert_eq!(pb_h.cap, 1168 - 1130);
+    assert!(pb_h.is_boundary && pb_h.is_turn_ckpt);
+
+    // Short last message: the shared `< |eot|>` at 1167 (plus the
+    // closing `< |eot|>` at 1184) makes 1168 both boundary and turn ckpt.
+    toks_hdr[1167] = eot;
+    let (seq_s, _rx5) = test_seq(toks_hdr, 1130);
+    let pb_s = prefill_boundary_cap(&seq_s, 64, eot);
+    assert_eq!(pb_s.cap, 1168 - 1130);
+    assert!(pb_s.is_boundary && pb_s.is_turn_ckpt);
+
+    // Vision end boundary aligns down to 16 tokens.
+    let (mut seq_v, _rx3) = test_seq(toks, 100);
+    seq_v.vis_images.push((
+        104,
+        Arc::new(EncodedImage {
+            n_tokens: 20,
+            grid_w: 4,
+            grid_h: 5,
+            content_hash: 0,
+            token_ids: vec![],
+            embds_f16: vec![],
+        }),
+    ));
+    let pb_v = prefill_boundary_cap(&seq_v, 64, eot);
+    // (104 + 20 + 1) / 16 * 16 = 112 -> cap = 12.
+    assert_eq!(pb_v.cap, 12);
+    assert!(pb_v.is_boundary);
+}
+
+#[test]
+fn prefill_boundary_cap_vend_aligned_equals_eot_is_turn_ckpt() {
+    // Image is the last content: vstart + n_tokens + 1 == 1184, the
+    // closing `< |eot|>` index, already 16-aligned (`1184 % 16 == 0`).
+    let eot = 999u32;
+    let mut toks = vec![10u32; 1190];
+    toks[1184] = eot;
+    toks[1185..].copy_from_slice(&[1, 2, 3, 4, 5]);
+    let (mut seq, _rx) = test_seq(toks, 1130);
+    seq.vis_images.push((
+        1040,
+        Arc::new(EncodedImage {
+            n_tokens: 143, // 1040 + 143 + 1 == 1184 == eot index
+            grid_w: 4,
+            grid_h: 5,
+            content_hash: 0,
+            token_ids: vec![],
+            embds_f16: vec![],
+        }),
+    ));
+    let pb = prefill_boundary_cap(&seq, 64, eot);
+    assert_eq!(pb.cap, 1184 - 1130);
+    assert!(pb.is_boundary);
+    assert!(pb.is_turn_ckpt, "vend_aligned == eot must save as turn checkpoint");
+}
+
+#[test]
+fn prefill_boundary_cap_warm_turn_below_512_remaining_still_checkpoints() {
+    // Hidden Bug #4: prompt_len - cached_len == 100 < 512, but the
+    // checkpoint (592) outruns the matched prefix (500), so it must save.
+    let eot = 999u32;
+    let mut seq = test_seq(vec![10u32; 600], 500).0;
+    seq.cached_len = 500;
+    let pb = prefill_boundary_cap(&seq, 128, eot);
+    assert_eq!(pb.cap, 592 - 500);
+    assert!(pb.is_boundary && pb.is_turn_ckpt);
+    let mut seq_at = test_seq(vec![10u32; 600], 592).0;
+    seq_at.cached_len = 500;
+    let pb_at = prefill_boundary_cap(&seq_at, 64, eot);
+    assert!(pb_at.save_turn_ckpt_now);
+    assert_eq!(pb_at.cap, 8);
+}
+
+#[test]
+fn asymmetric_interleave_caps_heavy_prefill_and_bursts_decoders() {
+    assert_eq!(asymmetric_interleave_plan(false, 200_000, 0, 512, 1024), (1024, 0));
+    assert_eq!(asymmetric_interleave_plan(false, 100, 0, 512, 1024), (1024, 0));
+    assert_eq!(asymmetric_interleave_plan(true, 4096, 3, 512, 1024), (512, 1));
+    assert_eq!(asymmetric_interleave_plan(true, 4097, 3, 512, 1024), (256, 1));
+    assert_eq!(asymmetric_interleave_plan(true, 16384, 3, 512, 1024), (256, 1));
+    assert_eq!(asymmetric_interleave_plan(true, 16385, 2, 512, 1024), (128, 4));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 8, 512, 1024), (128, 4));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 1, 512, 1024), (128, 2));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 512, 64), (64, 4));
+    assert_eq!(asymmetric_interleave_plan(true, 5000, 2, 512, 64), (64, 1));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 96, 1024), (96, 4));
+}
+
+#[test]
+fn full_vocab_lse_logprob_is_exact_and_missing_token_fails() {
+    let mut all_logits = vec![4.0f64, 2.0];
+    all_logits.extend(std::iter::repeat_n(1.5, 100));
+    let max_l = all_logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lse = (max_l + all_logits.iter().map(|v| (v - max_l).exp()).sum::<f64>().ln()) as f32;
+
+    let top_ids = [10i32, 20];
+    let top_vals = [4.0f32, 2.0];
+    let (lp, tops) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 2).unwrap();
+    let expected_20 = (2.0f64 - lse as f64) as f32;
+    assert!((lp - expected_20).abs() < 1e-6, "got={} expected={}", lp, expected_20);
+    assert_eq!(tops.len(), 2);
+    assert_eq!(tops[0].0, 10);
+    assert!((tops[0].1 - ((4.0f64 - lse as f64) as f32)).abs() < 1e-6);
+
+    let (lp1, tops1) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 1).unwrap();
+    assert!((lp1 - expected_20).abs() < 1e-6);
+    assert_eq!(tops1.len(), 1);
+    assert_eq!(tops1[0].0, 10);
+
+    let (lp0, tops0) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 0).unwrap();
+    assert!((lp0 - expected_20).abs() < 1e-6);
+    assert!(tops0.is_empty());
+
+    assert!(compute_emitted_and_top_logprobs(999, &top_ids, &top_vals, lse, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, f32::NAN, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, -1e30f32, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, 1e25f32, 2).is_err());
+
+    let (lp_clamp, _) = compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.99995, 1).unwrap();
+    assert_eq!(lp_clamp, 0.0);
+    assert!(compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.9, 1).is_err());
+    assert!(compute_emitted_and_top_logprobs(0, &[0, 10], &[-1e30, 4.0], lse, 2).is_err());
+}
+
+#[test]
+fn admission_decode_reserve_backpressures_262k_pool_without_blocking_single_request() {
+    assert_eq!(decode_reserve_pages(&[], 1_000_000, false), 0);
+    assert_eq!(decode_reserve_pages(&[], 512, false), 0);
+    assert_eq!(decode_reserve_pages(&[], 8192, true), 64);
+    assert_eq!(decode_reserve_pages(&[], 100_000, true), 64);
+    assert_eq!(decode_reserve_pages(&[(6000, 500)], 6000, true), 43 + 47);
+    assert_eq!(decode_reserve_pages(&[(6000, 12000)], 4096, true), 32);
+
+    const POOL_PAGES_262K: usize = 2048;
+    let prompt_pages = (5000usize + 1).div_ceil(128);
+    let mut active: Vec<(usize, usize)> = Vec::new();
+    let mut admitted = 0usize;
+    let mut used_pages = 0usize;
+    for _ in 0..64 {
+        let reserve = decode_reserve_pages(&active, 5500, !active.is_empty());
+        let avail = POOL_PAGES_262K.saturating_sub(used_pages);
+        if !active.is_empty() && prompt_pages + reserve > avail {
+            continue;
+        }
+        used_pages += prompt_pages;
+        active.push((5500, 0));
+        admitted += 1;
+    }
+    assert!((10..=24).contains(&admitted), "admitted={}", admitted);
+    let total_reserve: usize = active.iter().map(|&(m, g)| decode_reserve_pages(&[(m, g)], 0, true)).sum();
+    assert!(used_pages + total_reserve <= POOL_PAGES_262K + 64);
+
+    let mut active_1m: Vec<(usize, usize)> = Vec::new();
+    let mut used_1m = 0usize;
+    for _ in 0..20 {
+        let reserve = decode_reserve_pages(&active_1m, 5500, !active_1m.is_empty());
+        assert!(prompt_pages + reserve <= 8192 - used_1m);
+        used_1m += prompt_pages;
+        active_1m.push((5500, 0));
+    }
+    assert_eq!(active_1m.len(), 20);
+}
+
+#[test]
+fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors() {
+    let tok = Tokenizer::from_test_pieces(&[
+        ("hi", false),
+        ("<|eom|>", true),
+        ("<|eot|>", true),
+        ("<|eos|>", true),
+    ]);
+    let (mut seq, mut rx) = test_seq(Vec::new(), 1);
+    seq.prefill_done = true;
+
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some((&[2], &[1.0], 2.0))));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some((&[1], &[1.0], 2.0))));
+    assert_eq!(seq.gen_tokens.len(), 0);
+    assert_eq!(seq.logprobs.len(), 0);
+
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], 2.5))));
+    assert_eq!(seq.gen_tokens.len(), 1);
+    assert_eq!(seq.logprobs.len(), 1);
+
+    let ev0 = rx.try_recv().unwrap();
+    let ev1 = rx.try_recv().unwrap();
+    let ev2 = rx.try_recv().unwrap();
+    assert!(matches!(ev0, StreamEvent::Token { id: 2, logprob: None, .. }));
+    assert!(matches!(ev1, StreamEvent::Token { id: 1, logprob: None, .. }));
+    assert!(matches!(ev2, StreamEvent::Token { id: 0, logprob: Some(_), .. }));
+
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], -1e30))));
+    assert!(seq.errored);
+    assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Error(_)));
+}
+
+#[test]
+fn multibyte_emoji_split_across_tokens_emits_valid_utf8() {
+    let (mut seq, _rx) = test_seq(Vec::new(), 1);
+    seq.prefill_done = true;
+    seq.max_tokens = 16;
+    // Rocket emoji 🚀 = [0xF0, 0x9F, 0x9A, 0x80], fire 🔥 = [0xF0, 0x9F, 0x94, 0xA5]
+    assert_eq!(seq.decode_utf8_incremental(b"Hi "), "Hi ");
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+    assert_eq!(seq.decode_utf8_incremental(&[0x9A, 0x80]), "🚀");
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0]), "");
+    assert_eq!(seq.decode_utf8_incremental(&[0x9F, 0x94, 0xA5, b'!']), "🔥!");
+    assert!(seq.flush_utf8_pending().is_none());
+    // Incomplete dangling byte at EOS flushes to replacement char rather than being silently dropped
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+    assert_eq!(seq.flush_utf8_pending().as_deref(), Some("\u{FFFD}"));
+}
+
+#[test]
+fn utf8_tail_flushed_before_eom_eot_survives_stream_parser() {
+    use crate::chat::{MuseControlIds, MuseStreamParser, StreamDelta};
+    let tok = Tokenizer::from_test_pieces(&[
+        ("ok", false),
+        ("<|eom|>", true),
+        ("<|eot|>", true),
+        ("<|eos|>", true),
+    ]);
+    let ctrl = MuseControlIds { start: None, message: None, eom: Some(1), eot: Some(2) };
+    let (mut seq, mut rx) = test_seq(Vec::new(), 1);
+    seq.prefill_done = true;
+    seq.started_in_thinking = true;
+    seq.logprobs_top_n = None;
+    seq.max_tokens = 16;
+
+    // Seed dangling multibyte bytes right before <|eom|> (non-stopping control transition).
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, None));
+    assert_eq!(seq.gen_text, "\u{FFFD}<|eom|>");
+    assert!(seq.utf8_pending.is_empty());
+
+    let mut parser = MuseStreamParser::new_with_control_ids(true, false, ctrl);
+    let mut reasoning = String::new();
+    let mut saw_tail_before_eom = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let StreamEvent::Token { id, text, .. } = ev {
+            if text == "\u{FFFD}" {
+                assert_eq!(id, u32::MAX, "flushed tail before eom must use sentinel id");
+                saw_tail_before_eom = true;
+            }
+            for d in parser.push_token(id, &text) {
+                if let StreamDelta::Reasoning(s) = d {
+                    reasoning.push_str(&s);
+                }
+            }
+        }
+    }
+    for d in parser.finish() {
+        if let StreamDelta::Reasoning(s) = d {
+            reasoning.push_str(&s);
+        }
+    }
+    assert!(saw_tail_before_eom);
+    assert_eq!(reasoning, "\u{FFFD}");
+
+    // Seed dangling multibyte bytes right before <|eot|> (stopping transition).
+    assert_eq!(seq.decode_utf8_incremental(&[0xE2, 0x82]), "");
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, None));
+    assert!(seq.utf8_pending.is_empty());
+
+    let mut parser2 = MuseStreamParser::new_with_control_ids(false, false, ctrl);
+    let mut content = String::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let StreamEvent::Token { id, text, .. } = ev {
+            assert_eq!(id, u32::MAX, "flushed tail before eot must use sentinel id");
+            for d in parser2.push_token(id, &text) {
+                if let StreamDelta::Content(s) = d {
+                    content.push_str(&s);
+                }
+            }
+        }
+    }
+    for d in parser2.finish() {
+        if let StreamDelta::Content(s) = d {
+            content.push_str(&s);
+        }
+    }
+    assert_eq!(content, "\u{FFFD}");
+}
+
+#[test]
+fn final_stop_tap_flush_gate_cases() {
+    use super::admission::needs_final_stop_tap_flush;
+    use crate::radix::SNAP_MIN_TOKENS;
+
+    let (mut seq, _rx) = test_seq(vec![1; SNAP_MIN_TOKENS], 1);
+    seq.history = vec![1; SNAP_MIN_TOKENS];
+    seq.prefill_done = true;
+    seq.stopped_by_emit = true;
+    seq.dflash_slot = Some(0);
+    seq.df_taps_seeded = SNAP_MIN_TOKENS;
+    seq.pos = SNAP_MIN_TOKENS;
+    seq.hidraft_staged_len = 0;
+    seq.turn_ckpt_saved = false;
+    seq.errored = false;
+
+    assert!(needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    assert!(!needs_final_stop_tap_flush(&seq, false, SNAP_MIN_TOKENS + 64));
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 1));
+
+    seq.history.push(2); // already forwarded (e.g. accepted-loop stop)
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    seq.history.pop();
+
+    seq.turn_ckpt_saved = true;
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    seq.turn_ckpt_saved = false;
+
+    seq.hidraft_staged_len = 64;
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    seq.hidraft_staged_len = 0;
+
+    seq.stopped_by_emit = false;
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+}
+
+#[test]
+fn vis_cache_drops_only_the_least_recently_used_image() {
+    use super::admission::VisCache;
+    let img = || Arc::new(EncodedImage { n_tokens: 1, grid_w: 2, grid_h: 2, content_hash: 0, token_ids: vec![], embds_f16: vec![] });
+    let mut cache = VisCache::default();
+    for h in 0..VisCache::MAX as u64 {
+        cache.insert(h, img());
+    }
+    assert!(cache.get(0).is_some()); // used again: image 1 is now the oldest
+    cache.insert(1000, img());
+    assert!(cache.get(1).is_none());
+    assert!(cache.get(0).is_some() && cache.get(2).is_some() && cache.get(1000).is_some());
+}
