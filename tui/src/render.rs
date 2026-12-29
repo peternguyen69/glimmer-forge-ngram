@@ -151,7 +151,7 @@ fn hardware(st: &State, width: usize) -> Vec<String> {
     panel("Hardware", out, width)
 }
 
-fn speed_row(name: &str, d: &VecDeque<Entry>, detail: String, show_n: bool) -> String {
+fn speed_row(name: &str, d: &VecDeque<Entry>, detail: String, show_n: bool, total: Option<f64>) -> String {
     let (last, avg, top, low, count) = if d.is_empty() {
         ("–".to_string(), "–".to_string(), "–".to_string(), "–".to_string(), 0usize)
     } else {
@@ -160,8 +160,9 @@ fn speed_row(name: &str, d: &VecDeque<Entry>, detail: String, show_n: bool) -> S
         (last, format!("{wavg:.1}"), format!("{:.1}", d.iter().map(|x| x.tps).fold(f64::NEG_INFINITY, f64::max)),
          format!("{:.1}", d.iter().map(|x| x.tps).fold(f64::INFINITY, f64::min)), d.len())
     };
+    let total = total.map(|t| format!("{t:.1}")).unwrap_or_else(|| "–".to_string());
     if show_n {
-        format!("{name:<8}{last:>8} {avg:>8} {top:>8} {low:>8} {count:>9}  {detail}")
+        format!("{name:<8}{last:>8} {avg:>8} {top:>8} {low:>8} {count:>9} {total:>10}  {detail}")
     } else {
         format!("{name:<8}{last:>8} {avg:>8} {top:>8} {low:>8}  {detail}")
     }
@@ -181,7 +182,7 @@ fn speeds(st: &State, width: usize) -> Vec<String> {
     let show_n = width >= 64;
     out.push(String::new());
     if show_n {
-        out.push(format!("{DIM}{:<8}{:>8} {:>8} {:>8} {:>8} {:>9}  draft · cache{RESET}", "tokens/s", "last", "avg", "top", "low", "requests"));
+        out.push(format!("{DIM}{:<8}{:>8} {:>8} {:>8} {:>8} {:>9} {:>10}  draft · cache{RESET}", "tokens/s", "last", "avg", "top", "low", "requests", "last total"));
     } else {
         out.push(format!("{DIM}{:<8}{:>8} {:>8} {:>8} {:>8}  draft · cache{RESET}", "tokens/s", "last", "avg", "top", "low"));
     }
@@ -195,8 +196,9 @@ fn speeds(st: &State, width: usize) -> Vec<String> {
     let pre_detail = if l.prompt_total > 0 {
         format!("cache hit {:.1}%", l.cached_total as f64 / l.prompt_total as f64 * 100.0)
     } else { "–".to_string() };
-    out.push(speed_row("decode", &st.dec, dec_detail, show_n));
-    out.push(speed_row("prefill", &st.pre, pre_detail, show_n));
+    out.push(speed_row("decode", &st.dec, dec_detail, show_n, live_gen_tps(l)));
+    out.push(speed_row("prefill", &st.pre, pre_detail, show_n, live_prompt_tps(l)));
+    out.push(format!("{DIM}last / avg / top / low / requests: per stream · last total: aggregate, all streams{RESET}"));
     out.push(String::new());
     let dsp: Vec<f64> = st.dsp.iter().cloned().collect();
     let lo = dsp.iter().cloned().fold(f64::INFINITY, f64::min);
