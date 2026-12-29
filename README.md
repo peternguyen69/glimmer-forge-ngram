@@ -4,7 +4,7 @@ Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-f
 
 ## What we added
 
-- **`glimmer-tui`** — passive dashboard (spawn + `/metrics` polling + `nvidia-smi`). See `docs/fork-notes.md`.
+- **`glimmer-tui`** — passive dashboard (spawn + `/metrics` polling + `nvidia-smi`).
 - **Engram L1 graft** — nxtlvltech V3 adapter hooked in before block 1's attention. Ported from the b-line implementation: [`nxtlvlyt/b-line`](https://github.com/nxtlvlyt/b-line), adapter files from [`nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3).
 
 ## Get the files
@@ -40,7 +40,7 @@ Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimm
   serve --host 127.0.0.1 --port 8080 --draft-slots 8
 ```
 
-Replace `<MODELS>` and `<TABLES>` with your own folders. All flags except `--engram-tables` point at **files**; `--engram-tables` points at the **folder** holding the JSON + donor tokenizer + shard. Engram is Profile 1 (Q4TC) only. Full flag reference: `docs/fork-notes.md`.
+Replace `<MODELS>` and `<TABLES>` with your own folders. All flags except `--engram-tables` point at **files**; `--engram-tables` points at the **folder** holding the JSON + donor tokenizer + shard. Engram is Profile 1 (Q4TC) only.
 
 ## License and Attributions
 
