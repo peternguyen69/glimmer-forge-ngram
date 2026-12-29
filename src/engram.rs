@@ -227,8 +227,9 @@ impl TableReader {
         {
             let mut c = self.cache.lock().unwrap();
             if let Some(v) = c.map.get(&id).cloned() {
-                c.order.retain(|&x| x != id);
-                c.order.push_back(id);
+                // FIFO eviction only: touching `order` here is an O(cap) scan
+                // per hit and serializes every parallel fill thread on the
+                // lock. At ~1 GiB the working set mostly stays resident.
                 return Ok(*v);
             }
         }
