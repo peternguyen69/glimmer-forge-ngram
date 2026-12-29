@@ -9,34 +9,60 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   structs, `parse_lora_scaled`, and `main()` subcommand dispatch) declares
   every top-level module (`main.rs:3-19`: `chat`, `cli`, `config`, `cuda`,
   `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`, `scheduler`,
-  `selftest`, `server`, `spec`, `tokenizer`, `vision`, `weights`).
+  `selftest`, `server`, `spec`, `tokenizer`, `video` (+ `video_tests`),
+  `vision`, `weights`).
   Submodules live under `src/iq/`, `src/radix/`, `src/scheduler/`, `src/dflash/`,
   `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`, `src/server/`,
   `src/engine/`, and `src/ffi/`.
 - `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
   unchanged): `control` (control IDs, channel segmentation), `template`
   (ATEM rendering), `render_tools` (tool-block rendering), `raw_turn_cache`,
-  `schema`, `atem_parser`, `stream`, `json_guard`, plus `tests*` test suites.
-- `server/` (via `src/server/mod.rs`): `types` (DTOs + logprobs validation),
-  `openai`, `anthropic`, `stream` (SSE adapters), `health`; the router,
-  `run_http_server`, and `AppState` live in `mod.rs`.
+  `schema`, `atem_tags` (`quick-xml` tag parsing), `atem_parser`,
+  `atem_grammar` (opt-in `llguidance` Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`),
+  `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement),
+  plus `tests*` test suites. Crate-backed plumbing across `src/`:
+  `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
+  `data-url` (image/video data URIs), `lru` (CUDA-graph caches in
+  `engine/graph.rs` and `dflash/draft.rs`, `VisCache` in
+  `scheduler/admission.rs`, and `radix/ram_tier.rs`),
+  `xxhash-rust` (`xxh3`: disk record checksums and sampled-GGUF layout
+  fingerprints in `radix/disk_tier.rs`, `xxh3_128` checksums in
+  `radix/ram_tier.rs`),
+  `tempfile` + `tokio::process` (timeout-bounded `ffmpeg` extraction),
+  `aho-corasick` + heap BPE (`tokenizer.rs`), and `ImageReader::limits`
+  (`vision.rs`).
+- `server/` (via `src/server/mod.rs`): `types` (DTOs, strict validation,
+  typed errors), `openai`, `anthropic`, `stream` (SSE adapters), `health`
+  (Prometheus `/metrics`, `/health`, `/v1/models`), `discovery` (`/props`,
+  `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`),
+  `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`),
+  plus `tests`; the router, `auth_middleware`, `run_http_server_with_options`,
+  `ServerOptions`, and `AppState` live in `mod.rs`.
 - `ffi/` (via `src/ffi/mod.rs` re-exports, so `crate::ffi::*` is unchanged)
   is the sole Rust/CUDA bridge: `extern "C"` declarations whose `TokenMeta`
   layout (`ffi/mod.rs:15-16`) is compile-time asserted to 32 bytes and must
   stay byte-identical to `struct TokenMeta` in `cuda/glimmer_common.cuh`.
   Do not change one side without the other. Submodules: `kernels`, `gemm`,
   `attn`, `iq`, `dflash`, `vision`.
+- `vision.rs`: host-first `ParkedVision` (`load_host_first`) kept in
+  pageable host RAM and uploaded per image; `--vision-mode
+  auto|parked|resident` selects auto, parked, or resident placement.
 - `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
-  `launch_*` helpers): `kv_pool`, `scratch`, `forward_q4tc` (+ `q4tc_layers`
-  per-layer loop), `forward_iq`, `graph`, `bench_ops`, `bench_roofline`
-  (all-52-layer per-op profiler + RTX 3090 roofline accounting).
+  `launch_*` helpers): `kv_pool`, `kv_groups` (host-built variable-group
+  shared-KV plan), `scratch`, `forward_q4tc` (+ `q4tc_layers` per-layer loop),
+  `forward_iq`, `lm_head` (chunked `lm_head` tail reusing 64-row scratch),
+  `graph`, `bench_ops`, `bench_layers` (per-layer launch helpers for the
+  all-52-layer profiler), `bench_roofline` (all-52-layer per-op profiler + RTX
+  3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
   and the main loop): `state` (request/event/metrics types, `ActiveSeq`,
   scheduler handle), `admission` (`prepare_request`, queue admission with
   Radix prefix matching, retirement/cleanup), `prefill` (chunked and
   short-prompt batched prefill), `draft_pool` (fair value-aware dynamic
   draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `decode_plain`,
+  `json_rows` (JSON-mode candidate filtering for single rows and draft trees so
+  JSON requests speculate cleanly without silent prompt-tail schema injection),
   and `logprobs`.
 - `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
   `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
@@ -57,7 +83,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `cli/` (via `src/cli/mod.rs`, which holds `format_chat` and
   `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
   (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
-  (`run_vision_test`), `serve` (`run_serve`), plus `tests`/`qe_tests`
+  (`run_vision_test`), `serve` (`run_serve`), plus `tests.rs` and `qe_tests.rs`
   parity suites. The `Bench` subcommand is a one-line `run_fast_roi_bench`
   dispatch in `main.rs`.
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
@@ -66,10 +92,18 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
   `attn_logprobs`.
 - `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
-  `RadixKvManager`, `SNAP_MIN_TOKENS`): `blocks` (refcounted 128-token global
-  Q4_1 pages and 16-token sub-page radix blocks), `snaps` (byte-budgeted LRU
-  `SnapCache` with `SNAP_MIN_TOKENS = 512` and `turn_ckpt` eviction priority),
-  and `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
+  `RadixKvManager`, `SNAP_MIN_TOKENS`, `resolve_snap_budget_bytes`): `blocks`
+  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks),
+  `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
+  `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
+  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, `keep`
+  priority for turn checkpoints and system-prompt boundaries with fairness),
+  `ram_tier` (byte-budgeted host-RAM tier: `lru` caches for KV pages and
+  snaps, `xxh3_128` checksums; disabled at budget 0),
+  `disk_tier` (disk tier for KV pages and SWA-only snaps, never DFlash
+  K/V: `xxh3_128` record checksums and an `xxh3` layout fingerprint from
+  sampled 1 MiB GGUF start/middle/end reads plus layout fields), and
+  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
   upgrade).
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
   owns model execution; `scheduler/` owns request scheduling; `server/` owns
@@ -77,11 +111,20 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 ## Invariants
 
+- **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
+  paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
+  plumbing (grammars, XML, data URLs, LRU caches, tempfiles, subprocess
+  timeouts, multi-pattern matching, image limits) uses standard Rust crates.
 - Zero silent fallbacks: incompatible drafters, projectors, LoRA scales, or
   invalid `logprobs` requests fail loudly (see `README.md` strict contract).
   No silent CPU fallback or wrong-format acceptance.
 - No dead code / bloat. `cargo clippy --release --all-targets -- -D warnings`
   is a gate.
+- Comments cannot rot: never hardcode derived byte sizes, capacities, or counts
+  in prose comments without backing them with a named `const` and a compile-time
+  or unit-test assertion; point to the defining symbol instead.
+- Single canonical flag/route/metric name per concept — no unrequested aliases
+  or silent compat fallbacks.
 - `GLIMMER_CHECK_ONLY=1` must type-check without a CUDA toolkit; real builds
   go through `build.rs` (parallel `nvcc`, see `cuda/CONTEXT.md`).
 
@@ -91,10 +134,19 @@ Single concern per file; soft target ~500 lines, warn > 700, hard fail > 1,000.
 No WAIVEs: every `.rs` file is within the hard limit. Enforced by
 `python -I scripts/check_hygiene.py`.
 
-## Verification
+## Verification (Tier 0–3, stop on fail)
+
+Keep `target\staging` warm across iterations; prune only at milestone close if reclaiming disk.
 
 ```powershell
+# Tier 0 (<5s, zero compile)
 python -I scripts/check_hygiene.py --rust-only
-cargo clippy --release --all-targets --target-dir target\staging -- -D warnings
-cargo test --release --target-dir target\staging
+$env:GLIMMER_CHECK_ONLY="1"; cargo clippy --all-targets -- -D warnings; Remove-Item Env:GLIMMER_CHECK_ONLY
+
+# Tier 1 (incremental, changed module only; [profile.dev-release]: lto=false, codegen-units=16)
+cargo test --profile dev-release --target-dir target\staging <module_filter>
+
+# Tier 3 (release gate only, end of milestone)
+cargo clippy --release --locked --all-targets --target-dir target\staging -- -D warnings
+cargo test --release --locked --target-dir target\staging
 ```

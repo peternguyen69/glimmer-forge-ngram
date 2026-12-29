@@ -359,13 +359,14 @@ dflash_selector_lattice_kernel(
     #pragma unroll
     for (int c = 0; c < 16; ++c) {
         const int cid = cur_ids[c];
-        s_succ[c][tid] = df_bf16_to_f32(sel_next[(size_t)cid * 256 + tid]);
+        // The screen head returns id -1 for a row without finite logits: never index with it.
+        s_succ[c][tid] = (cid >= 0) ? df_bf16_to_f32(sel_next[(size_t)cid * 256 + tid]) : 0.0f;
     }
 
     const int n_pred = (e == 0) ? 1 : 16;
     for (int p = 0; p < n_pred; ++p) {
         const int pid = (e == 0) ? tokens[b * block_len] : topk_ids[(size_t)(row - 1) * 16 + p];
-        s_cond[p][tid] = df_bf16_to_f32(sel_prev[(size_t)pid * 256 + tid]) * g_val;
+        s_cond[p][tid] = (pid >= 0) ? df_bf16_to_f32(sel_prev[(size_t)pid * 256 + tid]) * g_val : 0.0f;
     }
     __syncthreads();
 
@@ -409,8 +410,20 @@ extern "C" void glimmer_dflash_bidir_attn(
     float* part_o, float* part_l, void* out,
     int M, int block_len, int il, float kq_scale, cudaStream_t stream
 ) {
+    static int df_sms = 0;
+    if (df_sms == 0) {
+        int dev = 0, sms = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            df_sms = sms;
+        } else {
+            df_sms = 82;
+        }
+    }
     const int batch_size = M / block_len;
-    int n_parts = (batch_size == 1) ? 8 : ((8 + batch_size - 1) / batch_size);
+    // Fill one 4-CTA/SM wave without spilling into a second wave (at B=8 on 82 SMs: n_parts=5 -> 320/328 CTAs).
+    const int target_pairs = (df_sms * 4) / DF_N_HEAD_KV;
+    int n_parts = (batch_size == 1) ? 8 : (target_pairs / batch_size);
     if (n_parts < 1) n_parts = 1;
     if (n_parts > 8) n_parts = 8;
     dim3 grid(batch_size * n_parts, DF_N_HEAD_KV);

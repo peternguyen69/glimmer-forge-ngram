@@ -99,8 +99,10 @@ fn duplicate_atem_in_self_and_tool_segment_emits_once_no_stray_leaks() {
     let stray = "Thinking.<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
     for step in [1, 3, 7] {
         let (r, c) = run_stream_chunked(stray, true, true, step);
-        assert!(!r.contains("<atem:"), "step={} leaked in reasoning: {:?}", step, r);
-        assert!(!c.contains("<atem:"), "step={} leaked in content: {:?}", step, c);
+        assert!(!r.contains("<atem:"), "step={} leaked open tag in reasoning: {:?}", step, r);
+        assert!(!c.contains("<atem:"), "step={} leaked open tag in content: {:?}", step, c);
+        assert!(!r.contains("</atem:"), "step={} leaked close tag in reasoning: {:?}", step, r);
+        assert!(!c.contains("</atem:"), "step={} leaked close tag in content: {:?}", step, c);
     }
 }
 
@@ -399,5 +401,312 @@ fn unclosed_last_parameter_recovered_on_truncated_output() {
     assert_eq!(p2.tool_calls.len(), 1);
     let args2: Value = serde_json::from_str(&p2.tool_calls[0].arguments).unwrap();
     assert_eq!(args2["command"], "pwd");
+}
+
+#[test]
+fn yahtzee_missing_quote_gt_before_param_recovers_tool_and_args() {
+    // Exact p1n16-yahtzee turn #02 regression: missing `">` between `web` and `<atem:parameter`.
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "web",
+            "parameters": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } }
+            }
+        }
+    })];
+    let query = "Yahtzee multiple Yahtzee bonus 100 points rules";
+    let mut tokens: Vec<(u32, String)> = Vec::new();
+    let mut next = 1000u32;
+    push_body(&mut tokens, &mut next, "Search web.");
+    tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+    push_header(&mut tokens, &mut next, "web");
+    push_body(&mut tokens, &mut next, calls_open());
+    push_body(&mut tokens, &mut next, "<atem:invoke name=\"web");
+    push_body(&mut tokens, &mut next, param_open("query"));
+    push_body(&mut tokens, &mut next, query);
+    push_body(&mut tokens, &mut next, param_close());
+    push_body(&mut tokens, &mut next, invoke_close());
+    push_body(&mut tokens, &mut next, calls_close());
+    tokens.push((MUSE_FALLBACK_EOT_ID, ctrl_tag("eot")));
+
+    let p = parse_assistant_tokens_ex(&tokens, test_ctrl(), true, Some(&tools), 48);
+    assert_eq!(p.tool_calls.len(), 1, "expected 1 repaired call: {:?}", p.tool_calls);
+    assert_eq!(p.tool_calls[0].name, "web");
+    let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+    assert_eq!(args["query"], query);
+    assert_eq!(p.reasoning.as_deref(), Some("Search web."));
+
+    // Also recover when closing quote was emitted but `>` was omitted (`name="web"<atem:parameter...`).
+    let raw_missing_gt = format!(
+        "{}{}{}<atem:invoke name=\"web\"{}{}{}{}{}{}",
+        ctrl_tag("eom"),
+        header("web"),
+        calls_open(),
+        param_open("query"),
+        query,
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p2 = parse_assistant_output_ex(&raw_missing_gt, true, Some(&tools), 49);
+    assert_eq!(p2.tool_calls.len(), 1);
+    assert_eq!(p2.tool_calls[0].name, "web");
+    let args2: Value = serde_json::from_str(&p2.tool_calls[0].arguments).unwrap();
+    assert_eq!(args2["query"], query);
+}
+
+#[test]
+fn invalid_and_undeclared_malformed_tool_names_are_rejected() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "web",
+            "parameters": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } }
+            }
+        }
+    })];
+    // Garbage `<bad>` name inside well-formed quotes must be rejected.
+    let raw_bad = format!(
+        "{}{}{}<atem:invoke name=\"foo<bad>\">{}{}{}{}{}{}",
+        ctrl_tag("eom"),
+        header("web"),
+        calls_open(),
+        param_open("query"),
+        "hi",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p = parse_assistant_output_ex(&raw_bad, true, Some(&tools), 1);
+    assert!(p.tool_calls.is_empty(), "garbage name must be rejected: {:?}", p.tool_calls);
+
+    // Undeclared tool with missing `">` must not be repaired when `declared` is non-empty.
+    let raw_undec = format!(
+        "{}{}{}<atem:invoke name=\"nope{}{}{}{}{}{}",
+        ctrl_tag("eom"),
+        header("nope"),
+        calls_open(),
+        param_open("query"),
+        "hi",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p2 = parse_assistant_output_ex(&raw_undec, true, Some(&tools), 2);
+    assert!(p2.tool_calls.is_empty(), "undeclared malformed name must be rejected: {:?}", p2.tool_calls);
+}
+
+#[test]
+fn malformed_param_opener_does_not_swallow_next_parameter() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "web",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }
+    })];
+    let raw = format!(
+        "{}{}{}{}<atem:parameter name=\"query{}{}{}{}{}{}",
+        ctrl_tag("eom"),
+        header("web"),
+        calls_open(),
+        invoke_open("web"),
+        param_open("limit"),
+        "5",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p = parse_assistant_output_ex(&raw, true, Some(&tools), 3);
+    assert_eq!(p.tool_calls.len(), 1);
+    let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+    assert_eq!(args.get("query"), None);
+    assert_eq!(args["limit"], 5);
+}
+
+#[test]
+fn unclosed_param_before_declared_next_param_recovers_both() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer" }
+                }
+            }
+        }
+    })];
+    let raw = format!(
+        "{}{}{}{}<atem:parameter name=\"path\">foo.py\n<atem:parameter name=\"line\">42</atem:parameter>{}{}{}",
+        ctrl_tag("eom"),
+        header("edit"),
+        calls_open(),
+        invoke_open("edit"),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p = parse_assistant_output_ex(&raw, true, Some(&tools), 4);
+    assert_eq!(p.tool_calls.len(), 1);
+    let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+    assert_eq!(args["path"], "foo.py");
+    assert_eq!(args["line"], 42);
+}
+
+#[test]
+fn two_inline_atem_blocks_preserve_middle_prose() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "parameters": {
+                "type": "object",
+                "properties": { "host": { "type": "string" } }
+            }
+        }
+    })];
+    let raw = format!(
+        "Start.{}{}{}{}{}{}{}\nMiddle prose mentioning `<atem:invoke name=\"fake\">`.\n{}{}{}{}{}{}{}Done.{}",
+        calls_open(),
+        invoke_open("ping"),
+        param_open("host"),
+        "a",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        calls_open(),
+        invoke_open("ping"),
+        param_open("host"),
+        "b",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p = parse_assistant_output_ex(&raw, false, Some(&tools), 10);
+    assert_eq!(p.tool_calls.len(), 2, "expected 2 calls: {:?}", p.tool_calls);
+    assert_eq!(p.tool_calls[0].name, "ping");
+    assert_eq!(p.tool_calls[1].name, "ping");
+    let a0: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+    let a1: Value = serde_json::from_str(&p.tool_calls[1].arguments).unwrap();
+    assert_eq!(a0["host"], "a");
+    assert_eq!(a1["host"], "b");
+    assert!(p.content.contains("Middle prose"), "lost middle prose: {:?}", p.content);
+    assert!(p.content.contains("Start.") && p.content.contains("Done."), "lost outer prose: {:?}", p.content);
+}
+
+#[test]
+fn has_tools_false_does_not_extract_inline_atem_blocks() {
+    let raw = format!(
+        "Example: {}{}{}{}{}{}{} end.{}",
+        calls_open(),
+        invoke_open("bash"),
+        param_open("command"),
+        "echo hi",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p = parse_assistant_output_ex(&raw, true, None, 20);
+    assert!(p.tool_calls.is_empty(), "must not invent calls when has_tools=false");
+    assert!(p.reasoning.as_deref().unwrap_or_default().contains("<atem:function_calls>"));
+    let (r, c) = run_stream_chunked(&raw, true, false, 5);
+    assert!(r.contains("<atem:function_calls>"));
+    assert!(c.is_empty());
+}
+
+#[test]
+fn stream_bare_atem_invoke_does_not_swallow_rest_of_reply() {
+    let raw = "Use `<atem:invoke name=\"foo\">` to call a tool, then keep reading this tail!<|eot|>";
+    for step in [1, 3, 7, 16] {
+        let (r, c) = run_stream_chunked(raw, false, true, step);
+        assert!(r.is_empty());
+        assert!(
+            c.contains("then keep reading this tail!"),
+            "step={step} swallowed tail: {c:?}"
+        );
+    }
+}
+
+#[test]
+fn tag_prefix_boundary_ignores_invoker_and_parameters() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "parameters": {
+                "type": "object",
+                "properties": { "host": { "type": "string" } }
+            }
+        }
+    })];
+    let raw = "Docs mention <atem:function_calls><atem:invoker name=\"x\"><atem:parameters name=\"y\">z</atem:parameters></atem:invoker></atem:function_calls> ok.<|eot|>";
+    let p = parse_assistant_output_ex(raw, false, Some(&tools), 30);
+    assert!(p.tool_calls.is_empty(), "prefix tags must not parse as calls: {:?}", p.tool_calls);
+    assert!(p.content.contains("<atem:invoker"));
+    assert!(p.content.contains("<atem:parameters"));
+}
+
+#[test]
+fn stream_split_closing_atem_tags_never_leak_and_preserve_html() {
+    let chunks = [
+        "Keep </a> and </div> ",
+        "</", "atem", ":parameter", ">",
+        " mid ",
+        "</atem:invoke", ">",
+        " tail ",
+        "</a", "tem:function_calls>",
+        " end",
+    ];
+    let mut sp = MuseStreamParser::new(true, true);
+    let mut r = String::new();
+    let mut c = String::new();
+    for ch in chunks {
+        for ev in sp.push(ch) {
+            match ev {
+                StreamDelta::Reasoning(s) => r.push_str(&s),
+                StreamDelta::Content(s) => c.push_str(&s),
+            }
+        }
+    }
+    for ev in sp.finish() {
+        match ev {
+            StreamDelta::Reasoning(s) => r.push_str(&s),
+            StreamDelta::Content(s) => c.push_str(&s),
+        }
+    }
+    assert!(!r.contains("</atem:") && !r.contains("<atem:"), "leaked in reasoning: {r:?}");
+    assert!(c.is_empty());
+    assert!(r.contains("Keep </a> and </div>"), "ordinary HTML lost: {r:?}");
+    assert!(r.contains("mid") && r.contains("tail") && r.contains("end"), "prose lost: {r:?}");
+
+    // Truncated closing ATEM tag at EOF must be dropped, while short `</` prose is preserved.
+    let mut sp2 = MuseStreamParser::new(true, true);
+    let mut r2 = String::new();
+    for ev in sp2.push("Draft </atem:param") {
+        if let StreamDelta::Reasoning(s) = ev { r2.push_str(&s); }
+    }
+    for ev in sp2.finish() {
+        if let StreamDelta::Reasoning(s) = ev { r2.push_str(&s); }
+    }
+    assert!(!r2.contains("</atem:"), "truncated close tag leaked: {r2:?}");
 }
 

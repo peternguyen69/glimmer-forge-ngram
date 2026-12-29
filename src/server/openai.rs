@@ -1,22 +1,27 @@
 //! `/v1/chat/completions` handler and its non-streaming response.
 
-use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay};
+use super::types::{
+    count_reasoning_tokens, openai_invalid_request, openai_scheduler_error,
+    parse_openai_logprobs_params, parse_reasoning_effort_with_default, parse_stops,
+    validate_unsupported_openai_params, ChatCompletionReq,
+};
+use super::{joined_token_text, now_unix_secs, record_raw_turn, HttpState};
+use crate::chat::{
+    atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
+    render_muse_chat_chunks_with_replay,
+};
 use crate::scheduler::{GenRequest, StreamEvent};
 use crate::spec::SampleParams;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::Json;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use super::types::{openai_invalid_request, parse_openai_logprobs_params, parse_stops, ChatCompletionReq};
-use super::{record_raw_turn, AppState};
 
-use super::joined_token_text;
 pub(crate) async fn chat_completions_handler(
-    State(st): State<Arc<AppState>>,
+    State(st): State<Arc<HttpState>>,
     payload: Result<Json<ChatCompletionReq>, JsonRejection>,
 ) -> Response {
     let Json(req) = match payload {
@@ -27,14 +32,28 @@ pub(crate) async fn chat_completions_handler(
                 Some("top_logprobs")
             } else if msg.contains("logprobs") {
                 Some("logprobs")
+            } else if msg.contains("reasoning_effort") {
+                Some("reasoning_effort")
+            } else if msg.contains("stream_options") {
+                Some("stream_options")
             } else {
                 None
             };
-            return openai_invalid_request(msg, param);
+            return openai_invalid_request(&msg, param);
         }
     };
+
+    if let Err((msg, param)) = validate_unsupported_openai_params(
+        req.presence_penalty,
+        req.frequency_penalty,
+        req.logit_bias.as_ref(),
+        req.tool_choice.as_ref(),
+    ) {
+        return openai_invalid_request(&msg, Some(param));
+    }
+
     let model_id = if req.model.is_empty() {
-        st.sched.metrics.model_name.clone()
+        st.app.sched.metrics.model_name.clone()
     } else {
         req.model.clone()
     };
@@ -73,76 +92,176 @@ pub(crate) async fn chat_completions_handler(
                     .and_then(|v| v.as_bool())
             })
             .unwrap_or(true);
-    let effort_str = req.reasoning_effort.as_deref().or_else(|| {
-        req.chat_template_kwargs
-            .as_ref()
-            .and_then(|v| v.get("reasoning_effort"))
-            .and_then(|v| v.as_str())
-    });
-    // Exact Meta Muse Glimmer 1.5 chat-template map & default (`xhigh` = 512)
-    let strength = match effort_str {
-        Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => 0,
-        Some("low") => 8,
-        Some("medium") => 32,
-        Some("high") => 256,
-        Some("xhigh") | None => 512,
-        _ => 512,
+
+    let effort_str = if let Some(ref s) = req.reasoning_effort {
+        Some(s.as_str())
+    } else if let Some(v) = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.get("reasoning_effort"))
+    {
+        match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.as_str()),
+            _ => {
+                return openai_invalid_request(
+                    "'chat_template_kwargs.reasoning_effort' must be a string",
+                    Some("reasoning_effort"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let strength = match parse_reasoning_effort_with_default(effort_str, st.default_reasoning_strength) {
+        Ok(s) => s,
+        Err(msg) => return openai_invalid_request(&msg, Some("reasoning_effort")),
     };
     let eff_thinking = enable_thinking && strength > 0;
 
-    let json_mode = req
-        .response_format
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t == "json_object" || t == "json_schema")
-        .unwrap_or(false);
+    let (json_mode, compiled_grammar) = match req.response_format.as_ref() {
+        None | Some(Value::Null) => (false, None),
+        Some(rf) => {
+            let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match rf_type {
+                "text" | "" => (false, None),
+                "json_object" => {
+                    let m = match st.grammar.as_ref() {
+                        Some(ge) => match ge.compile_json_object() {
+                            Ok(m) => Some(m),
+                            Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
+                        },
+                        None => None,
+                    };
+                    (true, m)
+                }
+                "json_schema" => {
+                    let schema = match rf
+                        .get("json_schema")
+                        .and_then(|js| js.get("schema"))
+                        .cloned()
+                    {
+                        Some(s) if s.is_object() => s,
+                        _ => {
+                            return openai_invalid_request(
+                                "'response_format.json_schema.schema' must be a JSON object",
+                                Some("response_format"),
+                            );
+                        }
+                    };
+                    let m = match st.grammar.as_ref() {
+                        Some(ge) => match ge.compile_json_schema(schema) {
+                            Ok(m) => Some(m),
+                            Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
+                        },
+                        None => None,
+                    };
+                    (true, m)
+                }
+                other => {
+                    return openai_invalid_request(
+                        &format!(
+                            "unsupported response_format.type '{}': expected 'text', 'json_object', or 'json_schema'",
+                            other
+                        ),
+                        Some("response_format"),
+                    );
+                }
+            }
+        }
+    };
 
     // If strict JSON mode requested, skip thinking prefix so JSON starts cleanly at `{`!
     let start_thinking = eff_thinking && !json_mode;
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let compiled_grammar = if compiled_grammar.is_none() && !json_mode && has_tools && atem_grammar_enabled() {
+        if let (Some(ge), Some(tools)) = (st.grammar.as_ref(), tools_owned.as_deref()) {
+            match build_atem_tool_grammar(tools) {
+                Some(lark) => match ge.compile_lark(lark) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        return openai_invalid_request(
+                            &format!("ATEM grammar compilation failed: {}", e),
+                            Some("tools"),
+                        );
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        compiled_grammar
+    };
 
     let prompt_parts = {
-        let rc_guard = st.raw_turn_cache.read().ok();
-        render_muse_chat_chunks_with_replay(
+        let rc_guard = st.app.raw_turn_cache.read().ok();
+        match render_muse_chat_chunks_with_replay(
             &req.messages,
             tools_owned.as_deref(),
             start_thinking,
             strength,
             rc_guard.as_deref(),
-        )
+            st.video_cfg.as_ref(),
+        ) {
+            Ok(parts) => parts,
+            Err(msg) => return openai_invalid_request(&msg, Some("messages")),
+        }
     };
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
     let stop_strings = parse_stops(&req.stop);
     let stream_mode = req.stream.unwrap_or(false);
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .map(|o| o.include_usage)
+        .unwrap_or(false);
     let return_progress = req.return_progress.unwrap_or(false);
-    let logprobs_top_n = match parse_openai_logprobs_params(req.logprobs.as_ref(), req.top_logprobs.as_ref()) {
-        Ok(v) => v,
-        Err((msg, param)) => return openai_invalid_request(msg, Some(param)),
-    };
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let cache_prompt = req.cache_prompt.unwrap_or(true);
+    let logprobs_top_n =
+        match parse_openai_logprobs_params(req.logprobs.as_ref(), req.top_logprobs.as_ref()) {
+            Ok(v) => v,
+            Err((msg, param)) => return openai_invalid_request(&msg, Some(param)),
+        };
     let want_logprobs = logprobs_top_n.is_some();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let req_id = st.sched.submit(GenRequest {
+    let req_id = st.app.sched.submit(GenRequest {
         id: 0,
         prompt_parts,
         max_tokens,
         params,
         stop_strings,
         json_mode,
+        grammar: compiled_grammar,
         started_in_thinking: start_thinking,
         logprobs_top_n,
         return_progress,
+        ignore_eos,
+        cache_prompt,
         tx,
     });
 
     let cid = format!("chatcmpl-{}", req_id);
+    let created = now_unix_secs();
 
     if stream_mode {
         return super::stream::openai_sse(
-            st, rx, req_id, cid, model_id, start_thinking, has_tools,
-            want_logprobs, tools_owned,
+            &st,
+            rx,
+            req_id,
+            cid,
+            created,
+            model_id,
+            start_thinking,
+            has_tools,
+            want_logprobs,
+            include_usage,
+            tools_owned,
         );
     }
 
@@ -182,26 +301,33 @@ pub(crate) async fn chat_completions_handler(
             }
             StreamEvent::Error(e) => {
                 tracing::error!("HTTP request error: {}", e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": {"message": e}})),
-                )
-                    .into_response();
+                return openai_scheduler_error(&e);
             }
         }
     }
 
+    st.telemetry.ttft_seconds.observe_seconds(ttft_ms / 1000.0);
+    st.telemetry
+        .request_prefill_time_seconds
+        .observe_seconds(ttft_ms / 1000.0);
+    st.telemetry
+        .request_decode_time_seconds
+        .observe_seconds(gen_ms / 1000.0);
+
     let raw = joined_token_text(&tokens);
+    let reasoning_tokens =
+        count_reasoning_tokens(&tokens, st.app.control_ids, start_thinking, has_tools)
+            .min(completion_tokens);
     let parsed = parse_assistant_tokens_ex(
         &tokens,
-        st.control_ids,
+        st.app.control_ids,
         start_thinking,
         tools_owned.as_deref(),
         req_id,
     );
     if finish_reason != "length" {
         record_raw_turn(
-            &st.raw_turn_cache,
+            &st.app.raw_turn_cache,
             start_thinking,
             &raw,
             None,
@@ -242,6 +368,7 @@ pub(crate) async fn chat_completions_handler(
     Json(json!({
         "id": cid,
         "object": "chat.completion",
+        "created": created,
         "model": model_id,
         "choices": [{
             "index": 0,
@@ -253,7 +380,8 @@ pub(crate) async fn chat_completions_handler(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
-            "prompt_tokens_details": { "cached_tokens": cached_tokens }
+            "prompt_tokens_details": { "cached_tokens": cached_tokens },
+            "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
         },
         "timings": {
             "prompt_n": prompt_tokens.saturating_sub(cached_tokens),

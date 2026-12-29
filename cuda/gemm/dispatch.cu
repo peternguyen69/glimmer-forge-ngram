@@ -156,6 +156,9 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         qe_register_persistent<4, 2, 2, 8, 7>("cudaFuncSetAttribute(prefill_128x128)");
         qe_register_persistent<4, 2, 4, 4, 7>("cudaFuncSetAttribute(prefill_256x64)");
         qe_register_persistent<4, 2, 2, 4, 8>("cudaFuncSetAttribute(decode_128x64)");
+        qe_register_persistent<4, 2, 4, 4, 5>("cudaFuncSetAttribute(decode_256x64_ns5)");
+        qe_register_persistent<4, 2, 4, 3, 5>("cudaFuncSetAttribute(decode_256x48_ns5)");
+        qe_register_persistent<4, 2, 2, 3, 8>("cudaFuncSetAttribute(decode_128x48_ns8)");
         qe_register_persistent<4, 2, 4, 2, 8>("cudaFuncSetAttribute(decode_256x32)");
         qe_register_persistent<4, 2, 4, 1, 8>("cudaFuncSetAttribute(decode_256x16)");
         g_qe_attr = true;
@@ -234,24 +237,23 @@ static void q4tcqe_matmul_impl(
         qe_geom = (e && e[0] == '2') ? 256 : 128;
     }
 
-    if (total_nt <= 12 && (rows % 128) == 0) {
-        const bool use256 = ((rows % 256) == 0) && (qe_geom == 256 || wide_gemm);
-        if (use256) {
-            if (qe_ext_persist && total_nt <= 8) {
-                launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 164, glu, stream);
-            } else {
-                launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, true, glu, stream);
-            }
-        } else {
-            launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 64, glu, stream);
-        }
+    const bool rows256 = (rows % 256) == 0;
+    if (total_nt <= 6 && (rows % 128) == 0) {
+        const int shape = (rows256 && (qe_geom == 256 || wide_gemm)) ? 48 : 348;
+        launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, shape, glu, stream);
+        return;
+    }
+    if (total_nt <= 8 && (rows % 128) == 0) {
+        const int shape = (rows256 && (qe_geom == 256 || wide_gemm)) ? 164 : 64;
+        launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, shape, glu, stream);
         return;
     }
 
-    const bool use_geom256 = (qe_geom == 256);
-    const bool use_chunk = (M >= 97) && ((rows % (use_geom256 ? 256 : 128)) == 0);
-    if (use_chunk) {
-        launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, use_geom256, glu, stream);
+    if (total_nt > 8 && (rows % 128) == 0) {
+        // 128x128 tiles, unless the last one would be at most half full: M = 129..192 costs three
+        // 256x64 tiles instead of the time of 256 rows.
+        const bool use256 = rows256 && (qe_geom == 256 || (total_nt - 1) % 16 < 8);
+        launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, use256, glu, stream);
         return;
     }
 

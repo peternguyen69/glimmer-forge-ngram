@@ -1,3 +1,141 @@
+# Glimmer Forge v0.3.5 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Prefix-Cache Retention & `SnapCache` Tiering (Zero Extra RAM by Default; thanks `@paciox` / `tracagnotto` for the RTX A4500 OpenCode reports):**
+  - Added three-tier priority (`SnapTier::{Reply, TurnCkpt, System}`) and DFlash-strip-before-evict in `src/radix/snaps.rs`, expanding the lean `384 MiB` default `SnapCache` from `4 -> 8` Q8_0 (or `5 -> 15` Q4_1) snapshots at `0` extra host RAM while keeping system-prompt boundaries protected last.
+  - Fixed `is_system_end` in `src/scheduler/prefill.rs` to match the first `<|eot|>` (so resumed multi-turn sessions cache their system prompt), added `32,768`-token strided SWA-only intermediate checkpoints on `>= 48K` prompts, separated `df_ring_seeded` from `df_taps_seeded` for HiDraft, unified cold HiDraft admission against `hidraft_budget_bytes()`, prevented degraded drafter-less snaps from shadowing turn checkpoints, and raised `RawTurnCache` per-entry limits (`256 KiB` value / `512 KiB` key under a `16 MiB` total cap).
+  - Fixed ATEM streaming closing-tag partial-prefix leak (`</atem:parameter>`, `</atem:invoke>`, `</atem:function_calls>`) in `src/chat/stream.rs` while preserving ordinary HTML closing tags.
+- **Host-First `ParkedVision` & `--vision-mode` (`src/vision.rs`, `src/cli/serve.rs`, `src/scheduler/admission.rs`):**
+  - `ParkedVision::load_host_first` stages `mmproj` directly into 256-byte-aligned pageable host RAM (`1,576 MiB`, `0` startup GPU `DevBuf`s, `0` WDDM shared memory), uploading on demand (`~206 ms`) and releasing immediately back to `0` VRAM.
+  - Added `--vision-mode auto|parked|resident` (`auto` keeps vision resident only when `>= 4,300 MiB` VRAM is free at startup, otherwise uses host-first `ParkedVision`; `--mmproj-vram-swap` remains as an alias for `parked`).
+  - Added automatic DFlash-swap fallback when free VRAM is below `weight_bytes + 256 MiB` (verified on Windows 11 RTX 3090 P1 `1.44M` with `0.83 GiB` free), and batched `ParkedVision::is_on_gpu()` / DFlash-swap residency across concurrent waiting requests and multi-image prompts so multi-image bursts incur at most one upload and zero spurious DFlash reloads.
+- **Strictly Opt-In Host-RAM & Async NVMe Disk KV Tiers (OFF by Default):**
+  - Default `--kv-ram-mib 0` and unset `--kv-cache-dir` / `--kv-cache-disk-gib 0` allocate `0` RAM, `0` pinned transfer rings, `0` background threads, and perform `0` disk I/O.
+  - `--kv-ram-mib` enables a byte-budgeted `lru` host-RAM KV tier (`src/radix/ram_tier.rs`) using bounded 8-slot pinned async D2H/H2D transfers (`src/cuda.rs`) and `xxh3_128` integrity checks.
+  - `--kv-cache-dir` + `--kv-cache-disk-gib` enables a prefix-deduplicated async NVMe disk KV tier (`src/radix/disk_tier.rs`, single `glimmer-kv-disk` writer thread, atomic `tempfile`+`sync_all`+`persist`, positional `seek_read`/`read_at`, `xxh3_128` verification with quarantine, OS free-space guard, sampled-GGUF layout fingerprint, and crash-safe cross-restart prefix recovery via `ensure_ancestors_on_disk`).
+  - Added 10 Prometheus `/metrics` series (`forge_dflash_strips_total`, `forge_kv_ram_*`, `forge_kv_disk_*`).
+- **Standard-Crate Plumbing & Serving Docs:**
+  - Added `xxhash-rust` (`xxh3`) for disk/RAM checksums, sampled GGUF fingerprints, and `VisCache` keys, and migrated CUDA graph sidecar LRUs in `src/engine/graph.rs` and `src/dflash/draft.rs` to `lru::LruCache::unbounded()`.
+  - Added [`docs/SERVING_PROFILES.md`](docs/SERVING_PROFILES.md) with `sm_86` VRAM ceilings (16 / 20 / 24 / 48 GiB) and actionable P1/P2/P3 and tiered-KV recipes.
+
+## Verification (v0.3.5, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `213/213 passed`.
+- `selftest` P1, P2, and P3: all `PASS` (`16/16` graph parity, `max_logit_diff = 0.00000`).
+- `production_gate.py` (default `384 MiB` `SnapCache`, RAM/disk tiers OFF, `soak_iters=24`): P1 `6/6` (`c=8` `595.4 tok/s`, soak RSS `+0.20 MiB`, WDDM `100.0 MiB`), P2 `6/6`, P3 `6/6` (soak RSS `+3.49 MiB`, WDDM `102.0 MiB`, `sse` `leaks: []`).
+- Overflow proofs (`--max-slots 1`, `384 MiB` `SnapCache`, 4 alternating conversations):
+  - Phase 1 (`262K` pool, `4x59.1K = 236K`): `99.97%` hit in `54-58 ms` TTFT (`14` DFlash strips, `0` misses).
+  - Phase 2 (`131K` pool, `4x44.6K = 178K > 131K`, `--kv-ram-mib 1024`): `99.95%` hit in `163-180 ms` (`1,738` RAM spills, `1,368` restores, `0` radix evictions).
+  - Phase 3 (`--kv-ram-mib 128 --kv-cache-dir <tmp> --kv-cache-disk-gib 4`): `99.95%` hit in `193-307 ms` (`1,291` disk writes, `1,229` restores, `0` errors), and `99.95%` hit in `302-306 ms` after full server restart (`692` disk restores, `0` errors).
+- 50-request (55-image) host-first `ParkedVision` verification (`40` unique `64x64..896x896` + `5` `VisCache` repeats + `5` concurrent `2x512x512` bursts): `50/50` (`100%`) color accuracy, `80.0 ms` `VisCache` hit median, `1` single `207 ms` upload across all `10` concurrent burst images (`189 ms`/image, `0` spurious DFlash swaps), `0` VRAM leak (`2.04 -> 2.05 GiB` free), `VisCache` `241.3 MB <= 512 MiB`.
+- `v0.3.5` release archives and CI runs will be pinned after tag push.
+
+---
+
+# Glimmer Forge v0.3.4 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Structured Outputs & Grammar Enforcement (`c2a9df8`):**
+  - Replaced `FastJsonGuard` with `llguidance` `v1.11.0` (`toktrie`) in `src/chat/json_guard.rs` and `src/scheduler/json_rows.rs`, supporting `json_object` and Draft 2020-12 `json_schema` constraints during speculative DFlash-2 decoding.
+  - Added opt-in ATEM tool-call Lark grammar generation in `src/chat/atem_grammar.rs` (`GLIMMER_ATEM_GRAMMAR=1`, default off to preserve unconstrained coding throughput).
+- **ATEM XML Parser Hardening (`f6a6c51`, `c2a9df8`):**
+  - Replaced hand-rolled XML tag scanning with `quick-xml` `v0.37.5` (`src/chat/atem_tags.rs`) and hardened opener recovery, tool-name validation, and inline block parsing in `src/chat/atem_parser.rs`.
+- **Standard-Crate Plumbing & Server/Tokenizer/GGUF Hardening (`95b4c52`):**
+  - Adopted `data-url`, `lru`, `tempfile`, `tokio::process` with bounded timeout (`GLIMMER_FFMPEG_TIMEOUT_SECS`, default `30`, range `1..=600`), `aho-corasick` + heap BPE in `src/tokenizer.rs`, and `ImageReader::limits` in `src/vision.rs`.
+  - Fixed `sse_prefix` JSON escaping, `stop`-string stripping, `thinking.budget_tokens` tier mapping, and `gguf.rs` checked arithmetic plus missing quantization type handling.
+- **Concurrent Coding Agent Runs (`v0.3.3` binary, RTX 3090 `262.5 W`, Win11 32 GB RAM, via Castor):**
+  - **P1 `n=8` (`4096 MiB` SnapCache, `16m 23s`, `162` reqs):** `680.0 tok/s` sustained 8-stream decode (`85.0 tok/s/stream`, `43.3 ms/step`), `4.38M` prompt / `4.22M` hit (`96.32%`), `240.0K` gen (`4.174 tok/step` cum.), `35.2%` KV pool, `100.0 MiB` WDDM shared flat, `0` radix evictions / HiDraft strips / preemptions (`8/8` games, `298/298` tests PASS).
+  - **P2 `n=8` (`2048 MiB` SnapCache, `18m 44s`, `107` reqs):** `256.3–261.3 tok/s` sustained 8-stream decode (`32.7–33.4 tok/s/stream`, `95.0 ms/step`), `2.59M` prompt / `2.46M` hit (`95.19%`), `230.7K` gen (`3.194 tok/step` cum.), `15.9%` of `2M` KV, `+95.8 MiB` WDDM excess over `2,570.24 MiB` host `token_embd`, `0` radix evictions / HiDraft strips / preemptions (`8/8` games, `296/296` tests PASS).
+  - **P1 `n=16` (`--swa-kv-type q4_1`, `4096 MiB` SnapCache, `15m 31s`, `279` reqs):** `889.4 tok/s` peak sustained 16-stream decode (`55.7 tok/s/stream`, `44.38 ms/step`; `571.7 tok/s` under heavy 38-prefill stress), `8.15M` prompt / `7.83M` hit (`96.05%`), `396.6K` gen (`2.974 tok/step` cum.), `60.42%` of `1M` KV (`~633.6K` tok), `100.0 MiB` WDDM shared flat, `1.23 GiB` VRAM free (`56` CUDA graphs, `0` drops), `0` radix evictions / HiDraft strips / preemptions (`16/16` games, `583/583` tests PASS).
+  - Full counters recorded in `results/multiagent_v033.json`.
+- **Hygiene & Docs:** added `STALE_HEADING_RE` and `README_PROSE_RE` checks to `scripts/check_hygiene.py`, refreshed banner SVGs to `v0.3.4`, and documented the standard-crate non-kernel plumbing invariant in `AGENTS.md` and `src/CONTEXT.md`.
+
+**Release assets (`e371377`, GitHub Actions run `52419659744`):** slim `glimmer-forge-v0.3.4-win-x64-sm86.zip` (`11,811,042 B`, SHA-256 `18566c60258e121cc5343729a72e1949c740f74cb05cc136b79dd463cbb64bc2`; inner `glimmer-forge.exe` `27,246,592 B`, SHA-256 `6B5E7B7864129BE27453CF117A5912940A0EFEEDB71BACAC3F24CAF876CC3421`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0–v0.3.3 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `49821c955b4892f6ea141581b4629a67279b5b723545c86206c5c3f3aab54bac`).
+
+## Verification (v0.3.4, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `166/166 passed`.
+- `selftest` P1, P2, and P3: all `PASS`.
+- GitHub Actions (`e37137705b6626329f2b173740ed512c1e7643da`): Release run `52419659744` (`[release-verify] OK: 4 PE binaries`, `actions/attest-build-provenance@v4`) and CI run `52419659566` (`161 passed, 5 filtered out` in `cuda-tests`) passed green.
+
+---
+
+# Glimmer Forge v0.3.3 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Speculative Decoding in JSON Mode (`src/scheduler/json_rows.rs`, PR `#16`; thanks `@ChriZzn`):**
+  - Added `GuardedTreeRows` to run speculative DFlash-2 tree verification while enforcing strict `json_guard.rs` grammar state row-by-row.
+  - Excludes silent `openai.rs` prompt-tail schema injection so caller prompts remain unmodified.
+  - Within 0.5% of plain DFlash-2 throughput with strict JSON output validation intact.
+- **Short-Message System-Prompt Boundary Snapshot & Cache Budget (PR `#15`; thanks `@ChriZzn` and `@mkjplayer`):**
+  - Saves the system-prompt boundary snapshot (`keep`) before short user messages instead of dropping short prefixes from snapshot retention, while preserving decoupled `SnapCache`, `GLIMMER_HIDRAFT_SNAP_MIB`, and slot fairness.
+  - Reaches 98.8% cache hit on short follow-ups.
+  - Added strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (default `384` MiB; invalid values fail loudly at startup).
+- **Default Reasoning Effort & Pageable Host-RAM `ParkedVision` (PR `#11`; thanks `@ChriZzn`):**
+  - Added strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` (default `xhigh`; invalid values fail loudly at startup) for requests that omit `reasoning_effort`.
+  - Moved `ParkedVision` weights to pageable host RAM (`Vec<u8>`), saving 1.80 GiB VRAM while keeping Windows WDDM shared memory flat at 100.0 MiB.
+
+**Release assets (`5bf8724`, GitHub Actions run `52397228892`):** slim `glimmer-forge-v0.3.3-win-x64-sm86.zip` (`11,233,827 B`, SHA-256 `3adcf6c235b5095caa971ad6ec0a812659fb93c86a905c7dd2bed391aae3cf84`; inner `glimmer-forge.exe` `26,040,832 B`, SHA-256 `DDABFCE1AC3BF52772C4278A1B9A6E6429C959ABF3C2AB6D87FC1D4D81E53A81`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0, v0.3.1, and v0.3.2 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `949bed4e9dba42b676a79e960a797456b478790f1d21bdeacab84ec2ac82fd3d`).
+
+## Verification (v0.3.3, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `146/146 passed`; `141 passed, 5 filtered out` with the 5 CI CPU-runner skips.
+- GitHub Actions (`5bf872412b8b0357e6975473943d2c0871e194a9` / pinned `ee718ef`): Release run `52397228892` and CI run `52398381384` passed green (`actions/attest-build-provenance@v4`; `141 passed, 5 skipped`).
+
+---
+
+# Glimmer Forge v0.3.2 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Cache, Vision & Stability Fixes (thanks `@ChriZzn`, `@mkjplayer`, and `@paciox`):**
+  - Decoupled `SnapCache` (`384 MiB` for SWA/DFlash) from HiDraft host snapshots with `GLIMMER_HIDRAFT_SNAP_MIB` (`1024 MiB` default, LRU-stripping `hidraft_q8` without evicting parent tail snapshots), addressing the `cached_tokens: 0` cache-eviction traces reported in Issue `#12` (`@mkjplayer`, `@paciox`).
+  - Restored `finish_seq` reply caching (`99.96%` alternating `59K` cache hit), added CoW self-eviction pinning, and integrated PR `#8` `pin_children` (`@ChriZzn`).
+  - `VisionSwap` preserves `hidraft_q8`; byte-budgeted `VisCache`, aspect-ratio clamp, and alpha-to-white compositing in `src/vision.rs`.
+  - Integrated PR `#13` FP16 saturation and `>= 0` guard in DFlash and PR `#9` LRU-half graph eviction (`@ChriZzn`).
+- **API, Observability, CLI & Video:**
+  - Replaced JSON counters with Prometheus `/metrics` (`vllm:*` + `forge_*`; `/metrics.json` removed).
+  - Added `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, and enriched `/v1/models`.
+  - Added `stream_options.include_usage`, `ignore_eos`, `cache_prompt`, and optional Bearer / `x-api-key` auth (`--api-key` / `GLIMMER_API_KEY`).
+  - Portable CLI (no hardcoded local model/draft/mmproj defaults; default `--alias muse-glimmer-1.5-30b`), external `ffmpeg`/`ffprobe` MP4 frame extraction (`--video-ffmpeg-dir` / `GLIMMER_VIDEO_FFMPEG_DIR`, `--max-video-frames`, `--video-fps`), and strict `src/chat/json_guard.rs`.
+- **Kernel & Scheduler Speedups (RTX 3090, `262.5 W`, `--release --locked`):**
+  - PR `#14` core wins (`@ChriZzn`): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
+  - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
+  - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
+  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
+- **Build, Hygiene & CI:**
+  - MSRV raised to `1.87`, enabled `redundant_clone` and `needless_pass_by_value` clippy lints, added CI path filters and `dev-release` CUDA tests (retaining the 5 CPU-runner skips from `0480beb`), and extended `scripts/verify_release_assets.py` to scan delay-load PE imports.
+
+**Release assets (`d16e70e`, GitHub Actions run `52392566466`):** slim `glimmer-forge-v0.3.2-win-x64-sm86.zip` (`11,225,111 B`, SHA-256 `ce110362c15cbbf51985a69f8790b27c44a8de3616af9957d8fbe44a7e6db926`; inner `glimmer-forge.exe` `26,027,008 B`, SHA-256 `A5B1D430899A917ABF2105EEA36A77BF9450DE6BCC0937C77ADDEC2BDC5561A7`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0 and v0.3.1 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `872954b0a4f3823eebb4c60f7e3547ddbf20ecd1d0351cbb2625ab8c335046d9`).
+
+## Verification (v0.3.2, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `140/140 passed` (`1.06 s`); `135 passed, 5 filtered out` with the 5 CI CPU-runner skips.
+- `production_gate.py`: `6/6` passed.
+- `selftest` P1, P2, and P3: `16/16` exact parity (including `M96/M128` `global_i8` parity).
+- GitHub Actions (`d16e70e87cbb35d65b15e3c1354fee16b9cbbb40`): CI run `52392562231` and Release run `52392566466` passed green (`actions/attest-build-provenance@v4`).
+
+---
+
 # Glimmer Forge v0.3.1 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`). Minimal patch over `v0.3.0` with two contributor bug fixes and build/CI hardening; CUDA kernels and CLI defaults are unchanged.
@@ -15,7 +153,9 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Release packaging runs `scripts/verify_release_assets.py` to parse every staged PE import and fail before upload if a non-system dependency is missing.
   - Windows CUDA CI job runs `cargo test --release` with 109 passed and 5 skipped (ISTA GGUF fixture + 4 GPU-only parity tests), with Rust build caching; shared MSVC environment composite action. Release workflow probe completed in 4m59s vs 14m46s before.
 
-## Verification (v0.3.1, Windows 11, RTX 3090 24 GB, `262.5 W`)
+**Release assets:** slim `glimmer-forge-v0.3.1-win-x64-sm86.zip` (`10,939,402 B`, SHA-256 `7cd53604f03eba657187e20f1a9be3395f6294f304388ab8cd1f0fc8eea9c05e`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0 and turbo v0.8.1 runtime pack), and `SHA256SUMS.txt` (`4b268669a51ba401db1eb0f742f12767684ced165a96ebbf574cf155c05acd2e`).
+
+## Verification (v0.3.1, GitHub Actions windows-2022, CUDA 13.1, no GPU required)
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - Windows CUDA CI (`windows-2022`, CUDA 13.1 subpackages): `109 passed; 0 failed; 5 filtered out`.

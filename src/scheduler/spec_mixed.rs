@@ -6,7 +6,7 @@ use super::spec_batch::step_batched_spec;
 use super::spec_single::step_single_spec;
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics, StreamEvent};
 use crate::cuda::{cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE};
-use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE};
 use crate::engine::GlimmerEngine;
 use crate::radix::RadixKvManager;
 use crate::tokenizer::Tokenizer;
@@ -77,7 +77,7 @@ pub(super) fn prepare_hidraft_ctx(
 ) -> Result<(usize, usize, usize)> {
     let dslot = seq.dflash_slot.unwrap();
     if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
-        if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + need_room > 2048 {
+        if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + need_room > DF_RING_CAP - 32 {
             if seq.hidraft_pending_bytes > 0 {
                 flush_hidraft_pending(eng, df, seq, true)?;
             }
@@ -158,7 +158,7 @@ pub(super) fn decode_after_prefill_mixed(
         (2..=32).contains(&dec_indices.len()) && {
             let n_spec = dec_indices
                 .iter()
-                .filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1 && !active[i].json_guard.enabled)
+                .filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1)
                 .count();
             n_spec >= 1 && (n_spec * 2 >= dec_indices.len() || n_spec >= 4)
         }

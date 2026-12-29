@@ -50,7 +50,6 @@ fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 pub const D_HIDDEN: usize = 6656;
 pub const D_ENGRAM: usize = 6144;
 pub const N_ROWS_PER_POS: usize = 24;
-const ROW_BYTES: usize = 264;
 const MAX_BRIDGES: usize = 64;
 const LRU_ROWS: usize = 32768;
 

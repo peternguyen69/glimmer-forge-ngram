@@ -1,37 +1,57 @@
 //! Production Zero-Stall OpenAI (`/v1/chat/completions`, `/v1/models`)
-//! + Anthropic (`/v1/messages`) HTTP/SSE + `/health` (`/v1/health`) + `/metrics` Server (Axum)!
-//!
-//! Router, `run_http_server` entry, `AppState`, and raw-turn recording.
+//! + Anthropic (`/v1/messages`, `/v1/messages/count_tokens`)
+//! + Discovery (`/props`, `/slots`, `/tokenize`, `/detokenize`)
+//! + `/health` (`/v1/health`) + Prometheus `/metrics` Server (Axum).
 
 use crate::chat::{
-    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint, declared_tool_names,
-    MuseControlIds, RawTurnCache, RawTurnEntry,
+    assistant_turn_key, canonical_assistant_turn_key, declared_tool_names, GrammarEngine,
+    MuseControlIds, RawTurnCache, RawTurnEntry, RawTurnKey, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
 };
 use crate::scheduler::EngineSchedulerHandle;
-use axum::extract::DefaultBodyLimit;
+use crate::tokenizer::Tokenizer;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod anthropic;
+mod discovery;
 mod health;
 mod openai;
 mod stream;
+mod telemetry;
+#[cfg(test)]
+mod tests;
 mod types;
 
+#[allow(unused_imports)]
+pub use telemetry::{PromHistogram, PromTelemetry, SlotSnapshot};
+
 use anthropic::anthropic_messages_handler;
+use discovery::{
+    anthropic_count_tokens_handler, detokenize_handler, props_handler, slots_handler,
+    tokenize_handler,
+};
 use health::{health_handler, metrics_handler, models_handler};
 use openai::chat_completions_handler;
+use types::{anthropic_error_response, openai_error_response};
 
 #[allow(unused_imports)]
-pub use types::{AnthropicReq, ChatCompletionReq, parse_openai_logprobs_params};
+pub use types::{
+    parse_anthropic_thinking, parse_anthropic_thinking_with_default,
+    parse_default_reasoning_effort, parse_openai_logprobs_params, parse_reasoning_effort,
+    parse_reasoning_effort_with_default, resolve_default_reasoning_effort,
+    validate_unsupported_openai_params, AnthropicCountTokensReq, AnthropicReq, ChatCompletionReq,
+    DetokenizeReq, StreamOptions, TokenizeReq,
+};
 #[allow(unused_imports)]
-pub(crate) use types::openai_invalid_request;
-#[allow(unused_imports)]
-pub(crate) use types::parse_stops;
-
+pub(crate) use types::{openai_invalid_request, parse_stops};
 
 pub struct AppState {
     pub sched: EngineSchedulerHandle,
@@ -39,6 +59,109 @@ pub struct AppState {
     pub raw_turn_cache: RwLock<RawTurnCache>,
     /// Muse control token IDs resolved once from the tokenizer vocab.
     pub control_ids: MuseControlIds,
+}
+
+/// Optional HTTP-layer configuration kept outside `AppState` so existing
+/// `AppState { ... }` callers continue compiling without modification.
+pub struct ServerOptions {
+    pub api_key: Option<String>,
+    pub tok: Option<Arc<Tokenizer>>,
+    pub vision_enabled: bool,
+    pub started_unix: u64,
+    pub telemetry: Arc<PromTelemetry>,
+    pub video_cfg: Option<crate::video::VideoConfig>,
+    pub default_reasoning_strength: u32,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            tok: None,
+            vision_enabled: false,
+            started_unix: now_unix_secs(),
+            telemetry: Arc::new(PromTelemetry::default()),
+            video_cfg: None,
+            default_reasoning_strength: 512,
+        }
+    }
+}
+
+pub(crate) struct HttpState {
+    pub app: Arc<AppState>,
+    pub api_key: Option<String>,
+    pub tok: Option<Arc<Tokenizer>>,
+    pub grammar: Option<Arc<GrammarEngine>>,
+    pub vision_enabled: bool,
+    pub started_unix: u64,
+    pub telemetry: Arc<PromTelemetry>,
+    pub video_cfg: Option<crate::video::VideoConfig>,
+    pub default_reasoning_strength: u32,
+}
+
+pub(crate) fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Constant-time byte slice comparison (does not short-circuit on mismatching bytes or length).
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn extract_request_api_key(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let auth = auth.trim();
+        if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(auth[7..].trim());
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+}
+
+async fn auth_middleware(
+    State(st): State<Arc<HttpState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = st.api_key.as_deref() else {
+        return next.run(req).await;
+    };
+    let supplied = extract_request_api_key(req.headers());
+    let ok = match supplied {
+        Some(k) => constant_time_eq(k.as_bytes(), expected.as_bytes()),
+        None => false,
+    };
+    if ok {
+        return next.run(req).await;
+    }
+    if req.uri().path().starts_with("/v1/messages") {
+        anthropic_error_response(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Invalid or missing API key",
+        )
+    } else {
+        openai_error_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing API key",
+            "authentication_error",
+            None,
+            Some("invalid_api_key"),
+        )
+    }
 }
 
 pub(crate) fn joined_token_text(tokens: &[(u32, String)]) -> String {
@@ -58,7 +181,9 @@ pub(crate) fn record_raw_turn(
         .trim_end_matches("<|eot|>")
         .trim_end_matches("<|eom|>")
         .trim_end_matches("<|end_of_text|>");
-    if raw_clean.is_empty() || raw_clean.len() > crate::chat::RAW_TURN_CACHE_MAX_ENTRY_BYTES {
+    // Single source of truth: the 256 KiB RawTurnCache entry cap (not a
+    // local duplicate); RawTurnCache::insert enforces it again on write.
+    if raw_clean.is_empty() || raw_clean.len() > RAW_TURN_CACHE_MAX_ENTRY_BYTES {
         return;
     }
     let fp_calls: Vec<(String, String)> = parsed
@@ -71,18 +196,15 @@ pub(crate) fn record_raw_turn(
         raw: raw_clean.to_string(),
     };
     let declared = declared_tool_names(tools);
-    // Insert BOTH exact and canonical fingerprints (shared canonicalization
-    // with the lookup in `render_muse_chat_chunks_with_replay`), plus the
-    // streamed variant's exact + canonical forms when available.
-    let mut keys: Vec<u64> = Vec::new();
-    let push_key = |keys: &mut Vec<u64>, k: u64| {
+    let mut keys: Vec<RawTurnKey> = Vec::new();
+    let push_key = |keys: &mut Vec<RawTurnKey>, k: RawTurnKey| {
         if !keys.contains(&k) {
             keys.push(k);
         }
     };
     push_key(
         &mut keys,
-        assistant_turn_fingerprint(
+        assistant_turn_key(
             parsed.reasoning.as_deref().unwrap_or(""),
             &parsed.content,
             &fp_calls,
@@ -90,7 +212,7 @@ pub(crate) fn record_raw_turn(
     );
     push_key(
         &mut keys,
-        canonical_assistant_turn_fingerprint(
+        canonical_assistant_turn_key(
             parsed.reasoning.as_deref().unwrap_or(""),
             &parsed.content,
             &fp_calls,
@@ -98,10 +220,10 @@ pub(crate) fn record_raw_turn(
         ),
     );
     if let (Some(src), Some(sc)) = (streamed_rc, streamed_content) {
-        push_key(&mut keys, assistant_turn_fingerprint(src, sc, &fp_calls));
+        push_key(&mut keys, assistant_turn_key(src, sc, &fp_calls));
         push_key(
             &mut keys,
-            canonical_assistant_turn_fingerprint(src, sc, &fp_calls, &declared),
+            canonical_assistant_turn_key(src, sc, &fp_calls, &declared),
         );
     }
     if let Ok(mut guard) = cache.write() {
@@ -111,16 +233,70 @@ pub(crate) fn record_raw_turn(
     }
 }
 
-pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::Result<()> {
-    let app = Router::new()
+pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> Router {
+    let grammar = opts.tok.as_ref().and_then(|t| match GrammarEngine::from_tokenizer(t) {
+        Ok(engine) => Some(Arc::new(engine)),
+        Err(e) => {
+            tracing::error!("failed to initialize llguidance GrammarEngine from tokenizer: {}", e);
+            None
+        }
+    });
+    let ctx = Arc::new(HttpState {
+        app: state,
+        api_key: opts.api_key.filter(|k| !k.is_empty()),
+        tok: opts.tok,
+        grammar,
+        vision_enabled: opts.vision_enabled,
+        started_unix: opts.started_unix,
+        telemetry: opts.telemetry,
+        video_cfg: opts.video_cfg,
+        default_reasoning_strength: opts.default_reasoning_strength,
+    });
+
+    let open = Router::new()
         .route("/health", get(health_handler))
         .route("/v1/health", get(health_handler))
-        .route("/metrics", get(metrics_handler))
+        .route("/metrics", get(metrics_handler));
+
+    let protected = Router::new()
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/messages", post(anthropic_messages_handler))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic_count_tokens_handler),
+        )
+        .route("/props", get(props_handler))
+        .route("/slots", get(slots_handler))
+        .route("/tokenize", post(tokenize_handler))
+        .route("/detokenize", post(detokenize_handler))
+        .route_layer(middleware::from_fn_with_state(ctx.clone(), auth_middleware));
+
+    open.merge(protected)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .with_state(state);
+        .with_state(ctx)
+}
+
+#[allow(dead_code)]
+pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with_options(state, ServerOptions::default())
+}
+
+#[allow(dead_code)]
+pub fn build_router_with_key(state: Arc<AppState>, api_key: Option<String>) -> Router {
+    let opts = ServerOptions {
+        api_key,
+        ..ServerOptions::default()
+    };
+    build_router_with_options(state, opts)
+}
+
+pub async fn run_http_server_with_options(
+    addr: SocketAddr,
+    state: Arc<AppState>,
+    opts: ServerOptions,
+) -> anyhow::Result<()> {
+    let app = build_router_with_options(state, opts);
 
     use axum::serve::ListenerExt as _;
     let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|tcp| {
@@ -131,93 +307,4 @@ pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::
     tracing::info!("Glimmer Forge HTTP/SSE server listening on http://{}", addr);
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{record_raw_turn, parse_openai_logprobs_params};
-    use crate::chat::{ChatMessage, ParsedAssistantOutput, ParsedToolCall, RawTurnCache};
-    use serde_json::{json, Value};
-    use std::sync::RwLock;
-
-    #[test]
-    fn openai_logprobs_validation_matrix() {
-        assert_eq!(parse_openai_logprobs_params(None, None), Ok(None));
-        assert_eq!(parse_openai_logprobs_params(Some(&json!(null)), None), Ok(None));
-        assert_eq!(parse_openai_logprobs_params(Some(&json!(false)), None), Ok(None));
-        assert_eq!(parse_openai_logprobs_params(Some(&json!(true)), None), Ok(Some(0)));
-        assert_eq!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(0))), Ok(Some(0)));
-        assert_eq!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(20))), Ok(Some(20)));
-
-        // Reject invalid types/ranges/combinations -> 400
-        assert!(parse_openai_logprobs_params(Some(&json!("yes")), None).is_err());
-        assert!(parse_openai_logprobs_params(Some(&json!(1)), None).is_err());
-        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(21))).is_err());
-        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(-1))).is_err());
-        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!(1.5))).is_err());
-        assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!("5"))).is_err());
-        assert!(parse_openai_logprobs_params(None, Some(&json!(0))).is_err());
-        assert!(parse_openai_logprobs_params(Some(&json!(false)), Some(&json!(5))).is_err());
-    }
-
-    #[test]
-    fn record_raw_turn_inserts_canonical_and_streamed_fingerprints() {
-        let tools = vec![json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})];
-        let parsed = ParsedAssistantOutput {
-            reasoning: Some("Run it.".to_string()),
-            content: String::new(),
-            tool_calls: vec![ParsedToolCall {
-                id: "call_1_1".to_string(),
-                // Deliberately un-normalized: canonical insert must map it to `bash`.
-                name: "bash.bash".to_string(),
-                arguments: " { \"command\" : \"pwd\" } ".to_string(),
-            }],
-        };
-        let cache = RwLock::new(RawTurnCache::default());
-        record_raw_turn(
-            &cache,
-            true,
-            "Run it.",
-            Some("\nRun it.\n"),
-            Some(""),
-            &parsed,
-            Some(&tools),
-        );
-        // Lookup echoes the normalized name and compact JSON: exact insert key
-        // differs (bash.bash + spaced args), canonical lookup must still hit.
-        let msgs = vec![
-            ChatMessage {
-                role: "user".into(),
-                content: Value::String("go".into()),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            },
-            ChatMessage {
-                role: "assistant".into(),
-                content: Value::String("".into()),
-                reasoning_content: Some("Run it.".to_string()),
-                tool_calls: Some(vec![json!({
-                    "id": "call_1_1",
-                    "type": "function",
-                    "function": { "name": "bash", "arguments": "{\"command\":\"pwd\"}" }
-                })]),
-                tool_call_id: None,
-                name: None,
-            },
-        ];
-        let guard = cache.read().unwrap();
-        let parts = crate::chat::render_muse_chat_chunks_with_replay(
-            &msgs,
-            Some(&tools),
-            true,
-            512,
-            Some(&*guard),
-        );
-        let crate::chat::PromptPart::TextChunk(ref chunk) = parts[2] else {
-            panic!("expected assistant chunk");
-        };
-        assert!(chunk.contains("Run it."));
-    }
 }

@@ -330,18 +330,17 @@ impl MuseStreamParser {
                     "</atem:function_calls>",
                 ];
                 if let Some(tag) = STRAY_ATEM_TAGS.iter().find(|t| self.pending.starts_with(*t)) {
-                    if *tag == "<atem:invoke" {
-                        self.in_inline_atem = true;
-                        continue;
-                    }
                     self.pending.drain(..tag.len());
                     continue;
                 }
-                if STRAY_ATEM_TAGS.iter().any(|t| t.starts_with(&self.pending) && self.pending.len() < t.len())
-                    && self.pending.starts_with("<atem:")
-                {
+                if STRAY_ATEM_TAGS.iter().any(|t| t.starts_with(&self.pending) && self.pending.len() < t.len()) {
                     if eof {
-                        self.pending.clear();
+                        if self.pending.starts_with("<atem:") || self.pending.starts_with("</atem:") {
+                            self.pending.clear();
+                        } else {
+                            let txt = std::mem::take(&mut self.pending);
+                            self.emit_for_current(&txt, out);
+                        }
                     }
                     break;
                 }

@@ -134,6 +134,8 @@ pub(super) fn step_batched_decode_plain(
                     }
                     tslots.push(ds as i32);
                     seq.df_taps_seeded += 1;
+                    // The shared `inject_taps` below always writes the ring.
+                    seq.df_ring_seeded += 1;
                 } else {
                     tslots.push(-1);
                 }
@@ -148,6 +150,7 @@ pub(super) fn step_batched_decode_plain(
             if !need_taps && seq.dflash_slot.is_some() {
                 // High-concurrency plain step skipped tap injection -> invalidate pre-gap ring so resume never reads stale holes!
                 seq.df_taps_seeded = 0;
+                seq.df_ring_seeded = 0;
                 seq.df_ring_start = seq.pos + 1;
             }
             seq.history.push(seq.anchor);
@@ -155,7 +158,7 @@ pub(super) fn step_batched_decode_plain(
             seq.decode_steps += 1;
             let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
             let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-            let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
+            let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
             seq.anchor = nxt;
             metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
             let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[j])) } else { None };

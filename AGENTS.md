@@ -13,6 +13,10 @@ Route by area; do not re-derive contracts from history — read the linked file 
 
 - **Zero silent fallbacks, zero dead code/bloat.** Fail loudly with an explicit
   error; never fall back to a slow, CPU, or wrong-format path. No unused code.
+- **Standard crates for non-kernel plumbing:** hand-rolled code belongs to
+  CUDA kernels, paged KV/radix/`SnapCache`, and the speculative scheduler; use
+  maintained crates (`llguidance`, `quick-xml`, `data-url`, `lru`, `xxhash-rust`,
+  `tempfile`, `aho-corasick`, `ImageReader::limits`) for everything else.
 - **Calibrated modularity:** single concern per file; soft target ~500 lines,
   warn > 700 lines, hard fail > 1,000 lines unless explicitly waived with
   `WAIVE: <relpath> — <reason>` in `src/CONTEXT.md` or `cuda/CONTEXT.md`.
@@ -20,16 +24,22 @@ Route by area; do not re-derive contracts from history — read the linked file 
 - **Register spills:** measure `lmem` and real RTX 3090 throughput together.
   Prefer `lmem == 0`, but never sacrifice verified ILP/throughput just to
   zero small spills (see `cuda/CONTEXT.md`).
-- `cargo clippy --release --all-targets -- -D warnings` must stay clean.
 - **Build/swap:** while a live server holds a Windows file lock on
   `target/release/glimmer-forge.exe`, build/test with
-  `--target-dir target/staging`. Once verified and the server is stopped,
-  swap cleanly into `target/release/glimmer-forge.exe` and remove
-  `target/staging` so no duplicate build bloat sits on disk.
-- **Git:** make clean, atomic local commits after verified milestones —
-  `cargo clippy`, `cargo test`, `python -I scripts/check_hygiene.py`, and
-  GPU `selftest` when kernels/runtime change. Never `git push`, force-push,
-  or rewrite published history without explicit user approval.
+  `--target-dir target/staging`. Keep `target/staging` warm across iterations;
+  once verified and the server is stopped, swap cleanly into
+  `target/release/glimmer-forge.exe`. Prune `target/staging` only at milestone
+  close if reclaiming disk.
+- **Verification (Tier 0–3, stop on fail):**
+  - Tier 0 (<5s): `python -I scripts/check_hygiene.py`; `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`.
+  - Tier 1 (incremental): `cargo test --profile dev-release --target-dir target\staging <module_filter>` (Rust) or `cargo build --profile dev-release --target-dir target\staging` (CUDA).
+  - Tier 2 (GPU smoke, ~1–2 min): single-profile `selftest`/repro when GPU is free and behavior changed.
+  - Tier 3 (release gate only): `cargo clippy --release --locked --all-targets -- -D warnings`, `cargo test --release --locked`, full GPU `selftest`, and public docs read-back.
+- **Git & PRs:** make clean, atomic local commits after verified milestones.
+  Never `git push`, force-push, or rewrite published history without explicit
+  user approval. Merge clean contributor PRs directly via GitHub; for adapted
+  PRs, push adapted commits to the PR branch when maintainer edits are enabled
+  and merge, or always include `Co-authored-by:` and release-note credit.
 - `build.rs` compiles every `cuda/**/*.cu` (recursive, sorted) in parallel;
   `GLIMMER_CHECK_ONLY=1` must keep working without a CUDA toolkit.
 - No stray `*.log` files (`*.log` is gitignored; delete strays, do not commit).
@@ -44,7 +54,7 @@ A release is incomplete until all 6 surfaces match:
 
 1. Version files: `Cargo.toml` / `Cargo.lock` / `results/MANIFEST.json`.
 2. `README.md` + `RELEASE_NOTES.md`: valid links, verified math/units,
-   zero internal dev noise.
+   plain prose (enforced by `check_hygiene.py`), zero internal dev noise.
 3. Prebuilt zip uploaded to the GitHub Release.
 4. Git tag + `main` pushed.
 5. Repo short description updated.

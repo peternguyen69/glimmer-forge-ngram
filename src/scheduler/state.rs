@@ -23,9 +23,12 @@ pub struct GenRequest {
     pub params: SampleParams,
     pub stop_strings: Vec<String>,
     pub json_mode: bool,
+    pub grammar: Option<llguidance::Matcher>,
     pub started_in_thinking: bool,
     pub logprobs_top_n: Option<usize>,
     pub return_progress: bool,
+    pub ignore_eos: bool,
+    pub cache_prompt: bool,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
@@ -66,9 +69,67 @@ pub struct ServerMetrics {
     pub spec_accepted_total: AtomicU64,
     pub spec_draft_total: AtomicU64,
     pub spec_draft_accepted: AtomicU64,
+    pub radix_evictions_total: AtomicU64,
+    pub snap_evictions_total: AtomicU64,
+    pub hidraft_strips_total: AtomicU64,
+    pub radix_miss_no_snap_total: AtomicU64,
+    pub queue_wait_ms_total: AtomicU64,
+    pub queue_wait_ms_last: AtomicU64,
+    pub swa_snaps_count: AtomicU64,
+    pub swa_dflash_bytes: AtomicU64,
+    pub hidraft_snap_bytes: AtomicU64,
+    pub vis_cache_bytes: AtomicU64,
+    pub dflash_strips_total: AtomicU64,
+    pub kv_ram_spills_total: AtomicU64,
+    pub kv_ram_restores_total: AtomicU64,
+    pub kv_ram_evictions_total: AtomicU64,
+    pub kv_ram_bytes: AtomicU64,
+    pub kv_disk_writes_total: AtomicU64,
+    pub kv_disk_restores_total: AtomicU64,
+    pub kv_disk_errors_total: AtomicU64,
+    pub kv_disk_evictions_total: AtomicU64,
+    pub kv_disk_bytes: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
     pub model_name: String,
+}
+
+impl ServerMetrics {
+    pub(super) fn sync_cache_stats(&self, rkv: &crate::radix::RadixKvManager, vis_cache_bytes: usize) {
+        self.radix_evictions_total.store(rkv.evictions, Ordering::Relaxed);
+        self.snap_evictions_total.store(rkv.swa_snaps.snap_evictions, Ordering::Relaxed);
+        self.hidraft_strips_total.store(rkv.swa_snaps.hidraft_strips, Ordering::Relaxed);
+        self.radix_miss_no_snap_total.store(rkv.miss_no_snap, Ordering::Relaxed);
+        self.swa_snaps_count.store(rkv.swa_snaps.len() as u64, Ordering::Relaxed);
+        self.swa_dflash_bytes.store(rkv.swa_snaps.swa_dflash_total_bytes() as u64, Ordering::Relaxed);
+        self.hidraft_snap_bytes.store(rkv.swa_snaps.hidraft_total_bytes() as u64, Ordering::Relaxed);
+        self.vis_cache_bytes.store(vis_cache_bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn sync_tier_stats(
+        &self,
+        dflash_strips: u64,
+        ram_spills: u64,
+        ram_restores: u64,
+        ram_evictions: u64,
+        ram_bytes: u64,
+        disk_writes: u64,
+        disk_restores: u64,
+        disk_errors: u64,
+        disk_evictions: u64,
+        disk_bytes: u64,
+    ) {
+        self.dflash_strips_total.store(dflash_strips, Ordering::Relaxed);
+        self.kv_ram_spills_total.store(ram_spills, Ordering::Relaxed);
+        self.kv_ram_restores_total.store(ram_restores, Ordering::Relaxed);
+        self.kv_ram_evictions_total.store(ram_evictions, Ordering::Relaxed);
+        self.kv_ram_bytes.store(ram_bytes, Ordering::Relaxed);
+        self.kv_disk_writes_total.store(disk_writes, Ordering::Relaxed);
+        self.kv_disk_restores_total.store(disk_restores, Ordering::Relaxed);
+        self.kv_disk_errors_total.store(disk_errors, Ordering::Relaxed);
+        self.kv_disk_evictions_total.store(disk_evictions, Ordering::Relaxed);
+        self.kv_disk_bytes.store(disk_bytes, Ordering::Relaxed);
+    }
 }
 
 pub(super) struct ActiveSeq {
@@ -77,6 +138,11 @@ pub(super) struct ActiveSeq {
     pub(super) dflash_slot: Option<usize>,
     pub(super) df_ring_start: usize,  // First position populated in this dflash_slot (supports dynamic slot promotion!)
     pub(super) df_taps_seeded: usize, // Count of taps injected into this dflash_slot
+    // Positions actually stored into `df.ring_k`/`df.ring_v` for this
+    // dflash_slot. Unlike `df_taps_seeded` (which also counts HiDraft
+    // capture-only rows injected with `write_ring == false`), this is the
+    // only gate for capturing DFlash ring bytes in a checkpoint.
+    pub(super) df_ring_seeded: usize,
     pub(super) df_wait_steps: usize,  // Decode steps spent unslotted (draft_pool fairness aging)
     pub(super) df_tenure_steps: usize, // Decode steps spent holding a dflash_slot (draft_pool hysteresis)
     pub(super) df_ema: f64,          // EMA of committed tokens from gov.ema_committed (init 2.5)
@@ -122,6 +188,8 @@ pub(super) struct ActiveSeq {
     pub(super) t_admit: Instant,
     pub(super) prefill_start: Instant,
     pub(super) return_progress: bool,
+    pub(super) ignore_eos: bool,
+    pub(super) cache_prompt: bool,
     pub(super) t_first_tok: Option<Instant>,
     pub(super) spec_steps: u64,
     pub(super) spec_accepted: u64,

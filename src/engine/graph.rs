@@ -1,15 +1,141 @@
 //! `forward_step*` entry points, CUDA graph capture/replay, and the eager
 //! prefill pipeline.
 
-use crate::cuda::{cudaMemcpyAsync, cuda_check, DevBuf, Event, GraphExec, CUDA_MEMCPY_DEVICE_TO_HOST};
+use crate::cuda::{cudaMemcpyAsync, cuda_check, vram_info, DevBuf, Event, GraphExec, CUDA_MEMCPY_DEVICE_TO_HOST};
 use crate::ffi::*;
 use anyhow::{bail, Result};
+use lru::LruCache;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
+use super::kv_groups::{detect_kv_group_size, with_group_table};
 use super::GlimmerEngine;
 
 use super::MAX_TOPK;
+
+type GraphKey = (usize, usize, bool, i32, bool);
+
+const GRAPH_MIN_FREE_BYTES: usize = 512 * 1024 * 1024;
+
+struct GraphLruState {
+    /// Order-only sidecar: LRU (front) -> MRU (back), `()` values. Capacity
+    /// is unbounded: `put` must never evict tracking while
+    /// `self.graphs` still holds the graph. Eviction is explicit in
+    /// `drop_lru_graphs` / `graph_room`, so the two never diverge.
+    order: LruCache<GraphKey, ()>,
+    cap: usize,
+    min_free: usize,
+}
+
+impl GraphLruState {
+    fn new() -> Self {
+        Self {
+            order: LruCache::unbounded(),
+            cap: max_graphs(),
+            min_free: GRAPH_MIN_FREE_BYTES,
+        }
+    }
+}
+
+/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 64).
+pub(super) fn max_graphs() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).max(2)
+    })
+}
+
+fn graph_lru_map() -> &'static Mutex<HashMap<usize, GraphLruState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, GraphLruState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl GlimmerEngine {
+    pub(crate) fn set_graph_min_free(&self, bytes: usize) {
+        let mut map = graph_lru_map().lock().unwrap();
+        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+        st.min_free = bytes;
+    }
+
+    fn touch_graph_lru(&self, key: GraphKey) {
+        let mut map = graph_lru_map().lock().unwrap();
+        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+        st.order.put(key, ());
+    }
+
+    /// Drop the least recently used decode graphs until `keep` remain.
+    pub(crate) fn drop_lru_graphs(&mut self, keep: usize) -> Result<()> {
+        let n = self.graphs.len();
+        if n <= keep {
+            return Ok(());
+        }
+        self.stream.sync()?;
+        let before = vram_info()?.0;
+        {
+            let mut map = graph_lru_map().lock().unwrap();
+            let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+            // Drain LRU-first via `pop_lru`, dropping stale entries for
+            // graphs no longer cached. Untracked graphs (never touched)
+            // go last, in ascending `GraphKey` order, matching the prior
+            // `tick == 0` tie-break. Survivors are re-`put` in order.
+            let mut order: Vec<GraphKey> = Vec::with_capacity(st.order.len());
+            while let Some((key, ())) = st.order.pop_lru() {
+                order.push(key);
+            }
+            order.retain(|k| self.graphs.contains_key(k));
+            let mut untracked: Vec<GraphKey> = self
+                .graphs
+                .keys()
+                .copied()
+                .filter(|k| !order.contains(k))
+                .collect();
+            untracked.sort_unstable();
+            order.extend(untracked);
+            let (dropped, kept) = order.split_at(n - keep);
+            for k in dropped {
+                self.graphs.remove(k);
+            }
+            for k in kept {
+                st.order.put(*k, ());
+            }
+        }
+        let after = vram_info()?.0;
+        tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
+        Ok(())
+    }
+
+    /// Drop every cached decode graph and its LRU tracking (e.g. before
+    /// uploading parked vision weights). `cap` / `min_free` policy is
+    /// preserved, so a `set_graph_min_free` reservation survives the trim.
+    pub fn clear_graphs(&mut self) {
+        let _ = self.stream.sync();
+        self.graphs.clear();
+        let mut map = graph_lru_map().lock().unwrap();
+        if let Some(st) = map.get_mut(&(self.stream.raw as usize)) {
+            st.order.clear();
+        }
+    }
+
+    /// Make room for one more graph. The driver keeps the memory of dropped graphs for new ones
+    /// instead of freeing it, so once free VRAM reaches `GRAPH_MIN_FREE_BYTES` the cache stops growing.
+    fn graph_room(&mut self) -> Result<()> {
+        let free = vram_info()?.0;
+        let n = self.graphs.len().max(16);
+        let drop_to = {
+            let mut map = graph_lru_map().lock().unwrap();
+            let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+            if free < st.min_free && n < st.cap {
+                tracing::info!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
+                st.cap = n;
+            }
+            if self.graphs.len() >= st.cap { Some(st.cap / 2) } else { None }
+        };
+        if let Some(keep) = drop_to {
+            self.drop_lru_graphs(keep)?;
+        }
+        Ok(())
+    }
 
     pub(crate) fn enqueue_forward(&self, m: usize, max_kv_len: usize, logit_rows: usize) -> Result<()> {
         self.scratch.set_active_slot(0);
@@ -54,37 +180,6 @@ impl GlimmerEngine {
         (true, m0.page_off, m0.kv_pos)
     }
 
-    /// Detect if consecutive groups of 16, 8, 4, or 2 queries share the exact same `(page_off, swa_slot)`
-    /// (enables 2x-16x Register-Q Shared-KV FlashDecoding on BOTH all 39 SWA layers AND all 13 Global layers!).
-    pub(crate) fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
-        let m = meta.len();
-        for g in [16usize, 12, 8, 4, 2] {
-            if m >= g && m.is_multiple_of(g) && meta.chunks(g).all(|ch| {
-                let p0 = ch[0].page_off;
-                let s0 = ch[0].swa_slot;
-                let tb0 = ch[0].tree_base_kv;
-                ch.iter().all(|tm| tm.page_off == p0 && tm.swa_slot == s0 && (tm.tree_base_kv >= 0) == (tb0 >= 0))
-            }) {
-                return g as i32;
-            }
-        }
-        // Variable-group SWA sentinel (-1): heterogeneous grow_together / piggybacked prefill
-        // runs sharing swa_slot (skips dummy rows in gqa16_splitkv_shared_kernel<1, 8, true>).
-        if (16..=64).contains(&m)
-            && meta.windows(2).any(|w| {
-                w[0].swa_slot >= 0
-                    && w[0].page_off >= 0
-                    && w[0].kv_len > 0
-                    && w[1].swa_slot == w[0].swa_slot
-                    && w[1].page_off >= 0
-                    && w[1].kv_len > 0
-            })
-        {
-            return -1;
-        }
-        1
-    }
-
     /// Run the 52 transformer layers ONCE with `logit_rows == 0`, leaving
     /// `residual[0..m]` clean and unquantized for later `lm_head` slicing.
     /// Split from the chunked tail so a caller can re-slice the *same*
@@ -110,8 +205,10 @@ impl GlimmerEngine {
         let kv_group_size = if is_causal_prefill {
             1
         } else {
-            Self::detect_kv_group_size(meta)
+            detect_kv_group_size(meta)
         };
+        let grouped_meta = if kv_group_size < 0 { with_group_table(meta) } else { Vec::new() };
+        let meta_rows = if kv_group_size < 0 { &grouped_meta[..] } else { meta };
         let eager_slot = self.pf_slot;
         if self.pf_used[eager_slot as usize] {
             if let Some(ev) = &self.pf_ev[eager_slot as usize] {
@@ -122,7 +219,7 @@ impl GlimmerEngine {
         self.scratch.stage_inputs_async(
             eager_slot,
             bytemuck::cast_slice(tokens),
-            bytemuck::cast_slice(meta),
+            bytemuck::cast_slice(meta_rows),
             bytemuck::cast_slice(page_table),
             self.stream.raw,
         )?;
@@ -308,7 +405,7 @@ impl GlimmerEngine {
         let vis_ptr = vis_buf.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null());
 
         let (is_causal_prefill, page_off_prefill, stage_pos0) = Self::detect_causal_prefill(meta);
-        let kv_group_size = if is_causal_prefill { 1 } else { Self::detect_kv_group_size(meta) };
+        let kv_group_size = if is_causal_prefill { 1 } else { detect_kv_group_size(meta) };
         if logit_rows > self.scratch.max_logit_rows {
             // Single-pass chunked lm_head (M = 65..=max_batch, zero extra
             // VRAM): run the 52 transformer layers ONCE with
@@ -336,7 +433,9 @@ impl GlimmerEngine {
             drop(vis_buf);
             return self.collect_lm_head_slices(&slices, m, need_lse);
         }
-        let decode_graph_path = use_graph && m <= 64 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
+        let grouped_meta = if kv_group_size < 0 { with_group_table(meta) } else { Vec::new() };
+        let meta_rows = if kv_group_size < 0 { &grouped_meta[..] } else { meta };
+        let decode_graph_path = use_graph && m <= 128 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
         let eager_slot: u8;
         if decode_graph_path {
             self.scratch.set_active_slot(0);
@@ -345,7 +444,7 @@ impl GlimmerEngine {
                 .copy_from_host_async(bytemuck::cast_slice(tokens), self.stream.raw)?;
             self.scratch
                 .meta_dev
-                .copy_from_host_async(bytemuck::cast_slice(meta), self.stream.raw)?;
+                .copy_from_host_async(bytemuck::cast_slice(meta_rows), self.stream.raw)?;
             if !page_table.is_empty() {
                 self.scratch
                     .page_tbl_dev
@@ -363,7 +462,7 @@ impl GlimmerEngine {
             self.scratch.stage_inputs_async(
                 eager_slot,
                 bytemuck::cast_slice(tokens),
-                bytemuck::cast_slice(meta),
+                bytemuck::cast_slice(meta_rows),
                 bytemuck::cast_slice(page_table),
                 self.stream.raw,
             )?;
@@ -383,17 +482,34 @@ impl GlimmerEngine {
                 16384
             };
             let key = (m, kv_bucket, capture_taps, kv_group_size, need_lse);
-            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64);
+            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128);
             if self.graphs.contains_key(&key) {
                 self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
+                self.touch_graph_lru(key);
             } else if is_canonical_m {
-                let g = GraphExec::capture(self.stream.raw, || {
+                self.graph_room()?;
+                let captured = GraphExec::capture(self.stream.raw, || {
                     self.enqueue_forward_with_taps(
                         m, kv_bucket, logit_rows, capture_taps, false, 0, 0, kv_group_size, std::ptr::null(), need_lse,
                     )
-                })?;
-                self.graphs.insert(key, g);
-                self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
+                });
+                match captured {
+                    Ok(g) => {
+                        g.launch(self.stream.raw)?;
+                        self.graphs.insert(key, g);
+                        self.touch_graph_lru(key);
+                        if self.graphs.len().is_multiple_of(8) {
+                            tracing::info!("graph cache: {} graphs, free VRAM {} MiB", self.graphs.len(), vram_info()?.0 >> 20);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("graph capture failed ({}), dropping cached graphs and running this step without one", e);
+                        self.drop_lru_graphs(0)?;
+                        self.enqueue_forward_with_taps(
+                            m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
+                        )?;
+                    }
+                }
             } else {
                 // Transient ramp-down batch size: run eagerly to avoid 150ms WDDM graph compile!
                 self.enqueue_forward_with_taps(

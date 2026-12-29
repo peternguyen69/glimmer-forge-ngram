@@ -11,10 +11,11 @@ use crate::planner::HybridDraftPlanner;
 use crate::radix::{hash_span, InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
 use crate::tokenizer::Tokenizer;
-use crate::vision::{EncodedImage, VisionEncoder};
+use crate::vision::{EncodedImage, ParkedVision, VisionEncoder};
 use anyhow::Result;
-use rustc_hash::FxHashMap;
+use lru::LruCache;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,41 +24,73 @@ use tokio::sync::mpsc;
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
-/// Encoded images (host RAM, ~13 MB each) by content hash. When full, only the least recently
-/// used entry goes, so a long agent conversation does not re-encode its whole image history.
-#[derive(Default)]
+/// Encoded images (host RAM, ~13 MB each) by content hash. Byte-budgeted true
+/// LRU (512 MiB default, capped at 256 entries as a safety backstop) so long
+/// agent conversations do not re-encode their image history or blow host RAM.
 pub(super) struct VisCache {
-    map: FxHashMap<u64, (u64, Arc<EncodedImage>)>,
-    tick: u64,
+    map: LruCache<u64, Arc<EncodedImage>>,
+    total_bytes: usize,
+}
+
+impl Default for VisCache {
+    fn default() -> Self {
+        Self {
+            map: LruCache::new(NonZeroUsize::new(Self::MAX).expect("non-zero VisCache::MAX")),
+            total_bytes: 0,
+        }
+    }
 }
 
 impl VisCache {
-    pub(super) const MAX: usize = 128;
+    pub(super) const MAX: usize = 256;
+    pub(super) const MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
+
+    #[inline]
+    fn image_bytes(image: &EncodedImage) -> usize {
+        image.embds_f16.len().saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(image.token_ids.len().saturating_mul(std::mem::size_of::<i32>()))
+    }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
 
     pub(super) fn get(&mut self, hash: u64) -> Option<Arc<EncodedImage>> {
-        self.tick += 1;
-        let entry = self.map.get_mut(&hash)?;
-        entry.0 = self.tick;
-        Some(entry.1.clone())
+        self.map.get(&hash).cloned()
     }
 
     pub(super) fn insert(&mut self, hash: u64, image: Arc<EncodedImage>) {
-        if self.map.len() >= Self::MAX && !self.map.contains_key(&hash) {
-            if let Some(oldest) = self.map.iter().min_by_key(|(_, (used, _))| *used).map(|(h, _)| *h) {
-                self.map.remove(&oldest);
+        let add_bytes = Self::image_bytes(&image);
+        if add_bytes > Self::MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.map.pop(&hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&old));
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= Self::MAX
+                || self.total_bytes.saturating_add(add_bytes) > Self::MAX_BYTES)
+        {
+            if let Some((_, evicted)) = self.map.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&evicted));
+            } else {
+                break;
             }
         }
-        self.tick += 1;
-        self.map.insert(hash, (self.tick, image));
+        self.total_bytes = self.total_bytes.saturating_add(add_bytes);
+        self.map.put(hash, image);
     }
 }
 
-pub(super) fn prepare_request(
+pub(super) fn prepare_request<'a>(
+    eng: &mut GlimmerEngine,
     req: &GenRequest,
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
+    parked_vision: &mut Option<ParkedVision>,
     mmproj_swap_path: Option<&std::path::Path>,
-    draft_swap_cfg: Option<(&std::path::Path, usize)>,
+    draft_swap_cfg: Option<(&'a std::path::Path, usize)>,
+    dflash_swapped: &mut Option<(&'a std::path::Path, usize)>,
     drafter: &mut Option<DFlash2Drafter>,
     active: &mut [ActiveSeq],
     free_df: &mut Vec<usize>,
@@ -83,11 +116,7 @@ pub(super) fn prepare_request(
                     all_tokens.extend_from_slice(&ids);
                     text_chunks.clear();
                 }
-                let mut h = 0xcbf2_9ce4_8422_2325u64;
-                for &b in bytes {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-                }
+                let h = xxhash_rust::xxh3::xxh3_64(bytes);
                 let enc = if let Some(cached) = vis_cache.get(h) {
                     tracing::info!("vision: image cache hit (reused encoded image)");
                     cached
@@ -96,6 +125,48 @@ pub(super) fn prepare_request(
                     let e = Arc::new(vis.encode_image_bytes(bytes, 896 * 896)?);
                     tracing::info!("vision: encoded {} tokens ({}x{}) via resident mmproj in {:.0} ms",
                         e.n_tokens, e.grid_w, e.grid_h, t0.elapsed().as_secs_f64() * 1000.0);
+                    vis_cache.insert(h, e.clone());
+                    e
+                } else if let Some(pv) = parked_vision.as_mut() {
+                    // DFlash-swap fallback: if parked vision is not already on
+                    // GPU and `free < weight_bytes() + 256 MiB`, clear cached
+                    // decode graphs and re-check; only if still tight, drop
+                    // DFlash once for the entire waiting batch so concurrent
+                    // requests and multi-image prompts amortize one upload and
+                    // at most one DFlash reload in `admit_waiting`.
+                    let need_bytes = pv.weight_bytes().saturating_add(256 * 1024 * 1024);
+                    let free_vram = || crate::cuda::vram_info().map(|(f, _)| f).unwrap_or(0);
+                    let mut tight = !pv.is_on_gpu() && free_vram() < need_bytes;
+                    if tight {
+                        eng.clear_graphs();
+                        tight = free_vram() < need_bytes;
+                    }
+                    if tight && dflash_swapped.is_none() {
+                        if let Some((dpath, dslots)) = draft_swap_cfg.filter(|_| drafter.is_some()) {
+                            drop(drafter.take());
+                            for s in active.iter_mut() {
+                                if s.dflash_slot.is_some() {
+                                    s.dflash_slot = None;
+                                    s.df_ring_start = s.pos;
+                                    s.df_taps_seeded = 0;
+                                    s.df_ring_seeded = 0;
+                                }
+                                s.hidraft_staged_len = 0;
+                                s.hidraft_pending_off = 0;
+                                s.hidraft_pending_bytes = 0;
+                            }
+                            // Keep slots out of `free_df` until the drafter is
+                            // successfully reloaded in `admit_waiting`.
+                            free_df.clear();
+                            rkv.clear_dflash_bindings();
+                            *dflash_swapped = Some((dpath, dslots));
+                            tracing::info!(
+                                "ParkedVisionSwap: temporarily dropped DFlash drafter ({} slots) to load parked vision with headroom",
+                                dslots
+                            );
+                        }
+                    }
+                    let e = Arc::new(pv.on_gpu(&eng.stream)?.encode_image_bytes(bytes, 896 * 896)?);
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(mp) = mmproj_swap_path {
@@ -113,13 +184,15 @@ pub(super) fn prepare_request(
                                 s.dflash_slot = None;
                                 s.df_ring_start = s.pos;
                                 s.df_taps_seeded = 0;
+                                s.df_ring_seeded = 0;
                             }
                             s.hidraft_staged_len = 0;
                             s.hidraft_pending_off = 0;
                             s.hidraft_pending_bytes = 0;
                         }
+                        // Same invariant as ParkedVisionSwap: slots return
+                        // to `free_df` only after a successful reload.
                         free_df.clear();
-                        free_df.extend((0..dslots).rev());
                         rkv.clear_dflash_bindings();
                         tracing::info!(
                             "VisionSwap: temporarily dropped DFlash drafter ({} slots) to load mmproj with headroom",
@@ -133,7 +206,9 @@ pub(super) fn prepare_request(
                         Ok(e)
                     })();
                     if let Some((dpath, dslots)) = dflash_swap {
-                        *drafter = Some(DFlash2Drafter::load(dpath, dslots)?);
+                        let reloaded = DFlash2Drafter::load(dpath, dslots)?;
+                        *drafter = Some(reloaded);
+                        free_df.extend((0..dslots).rev());
                         tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
                     }
                     let e = encoded?;
@@ -237,7 +312,6 @@ pub(super) fn needs_final_stop_tap_flush(
         && seq.dflash_slot.is_some()
         && seq.df_taps_seeded > 0
         && seq.hidraft_staged_len == 0
-        && !seq.turn_ckpt_saved
         && seq.history.len() == seq.pos
         && seq.pos + 1 < max_ctx
         && seq.history.len() + 1 >= SNAP_MIN_TOKENS
@@ -255,10 +329,11 @@ pub(super) fn finish_seq(
     metrics: &ServerMetrics,
 ) {
     let mut seq = active.swap_remove(idx);
-    if seq.hidraft_pending_bytes > 0 {
-        if let Some(df) = drafter {
-            let _ = flush_hidraft_pending(eng, df, &mut seq, true);
-        }
+    // Flush pending HiDraft BEFORE any `hidraft_staged_len` check below
+    // (`needs_final_stop_tap_flush` and the insert gate). The flush itself
+    // no-ops when `hidraft_pending_bytes == 0`.
+    if let Some(df) = drafter {
+        let _ = flush_hidraft_pending(eng, df, &mut seq, true);
     }
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
 
@@ -288,20 +363,26 @@ pub(super) fn finish_seq(
                     seq.history.push(seq.anchor);
                     seq.pos += 1;
                     seq.df_taps_seeded += 1;
+                    // `inject_taps` always writes `df.ring_k`/`df.ring_v`.
+                    seq.df_ring_seeded += 1;
                 }
             }
         }
     }
 
-    // Cache multi-turn prefixes >= SNAP_MIN_TOKENS into the 16-tok CoW
-    // Radix cache, but not when a turn checkpoint was already saved: the
-    // full history (including the generation header) is a redundant
-    // snapshot that would pollute the SnapCache and risk evicting the
-    // live turn checkpoint.
-    if seq.prefill_done && seq.history.len() >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
+    // Cache full multi-turn history (including the generated assistant reply)
+    // >= SNAP_MIN_TOKENS as a non-kept snapshot so it sits alongside any
+    // pre-`<|eot|>` turn checkpoint or system-prompt boundary without clearing `keep`.
+    // Skip a degraded snap when no drafter was passed and the history barely
+    // exceeds the prompt: a turn checkpoint already holds this prefix, and a
+    // drafter-less insert would only shadow that DFlash/HiDraft checkpoint.
+    let skip_degraded_snap = seq.turn_ckpt_saved
+        && drafter.is_none()
+        && seq.history.len() <= seq.prompt_len + 16;
+    if !skip_degraded_snap && seq.cache_prompt && seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
+            if seq.dflash_slot.is_some() && seq.df_ring_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
             &seq.history,
             &seq.page_tbl,
             seq.swa_slot,
@@ -394,30 +475,62 @@ pub(super) fn admit_waiting(
     req_rx: &mut mpsc::UnboundedReceiver<GenRequest>,
     tok: &Arc<Tokenizer>,
     vision: Option<&VisionEncoder>,
+    parked_vision: &mut Option<ParkedVision>,
     mmproj_swap_path: Option<&std::path::Path>,
     draft_swap_ref: Option<(&std::path::Path, usize)>,
     img_start_id: u32,
     img_end_id: u32,
     metrics: &ServerMetrics,
+    telemetry: &crate::server::PromTelemetry,
 ) -> bool {
+    let mut dflash_swapped: Option<(&std::path::Path, usize)> = None;
     // 1. Drain newly arrived requests (block when completely idle -> 0.000 CPU cores!)
     if active.is_empty() && waiting.is_empty() {
         match req_rx.blocking_recv() {
             Some(req) => {
-                let t_sub = Instant::now();
-                match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
-                    Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
-                    Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
+                if !req.tx.is_closed() {
+                    let t_sub = Instant::now();
+                    match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                        Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
+                        Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
+                    }
                 }
             }
             None => return true,
         }
     }
     while let Ok(req) = req_rx.try_recv() {
+        if req.tx.is_closed() {
+            continue;
+        }
         let t_sub = Instant::now();
-        match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+        match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
+        }
+    }
+    // All waiting images are encoded: release GPU buffers before the next model
+    // step, then reload DFlash once if any request in this batch swapped it out.
+    if let Some(pv) = parked_vision.as_mut() {
+        pv.release();
+    }
+    if let Some((dpath, dslots)) = dflash_swapped {
+        match DFlash2Drafter::load(dpath, dslots) {
+            Ok(reloaded) => {
+                *drafter = Some(reloaded);
+                free_df.extend((0..dslots).rev());
+                tracing::info!(
+                    "ParkedVisionSwap: reloaded DFlash drafter ({} slots) after parked vision encode",
+                    dslots
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    "ParkedVisionSwap: failed to reload DFlash drafter ({} slots): {}",
+                    dslots,
+                    e
+                );
+            }
         }
     }
 
@@ -443,22 +556,26 @@ pub(super) fn admit_waiting(
         let swa_slot = free_swa.pop().unwrap();
         let df_slot = free_df.pop();
 
-        // Try 16-token sub-page CoW Radix prefix match!
-        let (matched, mut page_tbl, df_restored, hd_restored) = match rkv.match_and_restore(
-            &mut eng.kv,
-            if df_slot.is_some() { drafter.as_ref() } else { None },
-            &ptoks,
-            swa_slot,
-            df_slot.unwrap_or(0),
-            eng.stream.raw,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                free_swa.push(swa_slot);
-                if let Some(d) = df_slot { free_df.push(d); }
-                let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e)));
-                continue;
+        // Try 16-token sub-page CoW Radix prefix match (skipped when cache_prompt is false).
+        let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
+            match rkv.match_and_restore(
+                &mut eng.kv,
+                if df_slot.is_some() { drafter.as_ref() } else { None },
+                &ptoks,
+                swa_slot,
+                df_slot.unwrap_or(0),
+                eng.stream.raw,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    free_swa.push(swa_slot);
+                    if let Some(d) = df_slot { free_df.push(d); }
+                    let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e)));
+                    continue;
+                }
             }
+        } else {
+            (0, Vec::new(), false, None)
         };
 
         // In-flight prefix deduplication: if another active request is prefilling a longer shared prefix, wait!
@@ -480,8 +597,7 @@ pub(super) fn admit_waiting(
             .map(|s| (s.max_tokens, s.gen_tokens.len()))
             .collect();
         let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, !active.is_empty());
-        let avail_plus_evict = eng.kv.free_pages.len()
-            + (0..rkv.active_refs.len()).filter(|&p| rkv.active_refs[p] == 0 && rkv.block_refs[p] > 0).count();
+        let avail_plus_evict = eng.kv.free_pages.len() + rkv.count_evictable_pages();
         if !active.is_empty() && extra_needed + reserve_pages > avail_plus_evict {
             rkv.release_pages(&mut eng.kv, &page_tbl);
             free_swa.push(swa_slot);
@@ -505,7 +621,7 @@ pub(super) fn admit_waiting(
         }
 
         // Register in-flight prefix checkpoints (every 1024 tok + final EOT boundary) for concurrent swarm dedup!
-        if ptoks.len() - matched >= 256 {
+        if req.cache_prompt && ptoks.len() - matched >= 256 {
             let mut cps = Vec::new();
             let mut cur = 0u64;
             let mut off = 0usize;
@@ -539,8 +655,9 @@ pub(super) fn admit_waiting(
         let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0");
         let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
         let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
+        let hd_cap = rkv.swa_snaps.hidraft_budget_bytes();
         let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
-            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > 2048 {
+            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > DF_RING_CAP {
                 let tail_cap = (prompt_len.saturating_sub(matched) + 512) * HD_TOK_Q8_BYTES;
                 (true, Some(hd_arc), Vec::with_capacity(tail_cap))
             } else {
@@ -550,7 +667,11 @@ pub(super) fn admit_waiting(
             && drafter.is_some()
             && df_slot.is_some()
             && matched == 0
-            && prompt_len > 2048
+            && prompt_len > DF_RING_CAP
+            // Fresh cold tail must fit the HiDraft snap budget on its own,
+            // not just the 12 GiB aggregate: `snapshot_tail` drops a tail
+            // over `hd_cap`, so allocating one here would be wasted.
+            && need_hd_bytes <= hd_cap
             && cur_hd_bytes.saturating_add(need_hd_bytes) <= 12usize * 1024 * 1024 * 1024
         {
             (true, None, Vec::with_capacity(need_hd_bytes))
@@ -560,6 +681,12 @@ pub(super) fn admit_waiting(
         let history = ptoks.clone();
 
         let prefill_start = Instant::now();
+        let queue_wait_ms = prefill_start.saturating_duration_since(t_sub).as_millis() as u64;
+        metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
+        metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
+        telemetry
+            .request_queue_time_seconds
+            .observe_seconds(queue_wait_ms as f64 / 1000.0);
         if req.return_progress && matched > 0 {
             let _ = req.tx.send(StreamEvent::PromptProgress {
                 total: prompt_len,
@@ -582,6 +709,7 @@ pub(super) fn admit_waiting(
             dflash_slot: df_slot,
             df_ring_start: if df_restored { matched.saturating_sub(DF_RING_CAP) } else { matched },
             df_taps_seeded: if df_restored { matched.min(DF_RING_CAP) } else { 0 },
+            df_ring_seeded: if df_restored { matched.min(DF_RING_CAP) } else { 0 },
             df_wait_steps: 0,
             df_tenure_steps: 0,
             df_ema: 2.5,
@@ -616,7 +744,10 @@ pub(super) fn admit_waiting(
             max_tokens: req.max_tokens,
             params: req.params,
             stop_strings: req.stop_strings,
-            json_guard: FastJsonGuard::new(req.json_mode),
+            json_guard: match req.grammar.clone() {
+                Some(matcher) => FastJsonGuard::from_matcher(matcher),
+                None => FastJsonGuard::new(req.json_mode),
+            },
             suffix,
             planner: HybridDraftPlanner::new(req.params.seed),
             gov: SpecGovernor::default(),
@@ -625,6 +756,8 @@ pub(super) fn admit_waiting(
             t_admit: Instant::now(),
             prefill_start,
             return_progress: req.return_progress,
+            ignore_eos: req.ignore_eos,
+            cache_prompt: req.cache_prompt,
             t_first_tok: None,
             spec_steps: 0,
             spec_accepted: 0,
@@ -647,6 +780,7 @@ pub(super) fn admit_waiting(
     super::draft_pool::rebalance_draft_slots(active, free_df, max_df_slots);
     metrics.active_seqs.store(active.len() as u64, Ordering::Relaxed);
     metrics.waiting_seqs.store(waiting.len() as u64, Ordering::Relaxed);
+    metrics.sync_cache_stats(rkv, vis_cache.total_bytes());
     false
 }
 

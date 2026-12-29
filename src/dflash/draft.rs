@@ -13,9 +13,26 @@ use crate::engine::GlimmerEngine;
 use crate::ffi::*;
 use crate::weights::{Q4TcMatrix, Q4TcQeMatrix, WeightMat};
 use anyhow::{bail, Result};
+use lru::LruCache;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use super::graph::{prof_draft_ops_enabled, prof_enabled};
+
+const DRAFT_GRAPH_CAP: usize = 32;
+
+/// Order-only sidecar for `draft_graphs`: LRU (front) -> MRU (back), `()`
+/// values. Capacity is deliberately `usize::MAX`: `put` must never evict
+/// tracking while `draft_graphs` still holds the graph. Eviction is
+/// explicit (halve to `DRAFT_GRAPH_CAP / 2` when full), so the two maps
+/// never diverge.
+type DraftGraphLru = LruCache<(usize, usize), ()>;
+
+fn draft_graph_lru_map() -> &'static Mutex<HashMap<usize, DraftGraphLru>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DraftGraphLru>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 impl DFlash2Drafter {
     pub(super) fn launch_q4tc(&self, mat: &Q4TcMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
@@ -430,15 +447,62 @@ impl DFlash2Drafter {
             self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
         } else {
             let mut graphs = self.draft_graphs.lock().unwrap();
+            let mut lru_map = draft_graph_lru_map().lock().unwrap();
+            let lru = lru_map
+                .entry(self.tokens_dev.ptr as usize)
+                .or_insert_with(LruCache::unbounded);
             let key = (batch_size, block_len);
-            if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
-                let g = GraphExec::capture(stream, || {
+            if let Some(g) = graphs.get(&key) {
+                g.launch(stream)?;
+                lru.put(key, ());
+            } else {
+                if graphs.len() >= DRAFT_GRAPH_CAP {
+                    eng.stream.sync()?;
+                    let n = graphs.len();
+                    let keep = DRAFT_GRAPH_CAP / 2;
+                    // Drain LRU-first via `pop_lru`, dropping stale
+                    // entries for graphs no longer cached. Untracked
+                    // graphs go last, ascending, matching the prior
+                    // `tick == 0` tie-break. Survivors are re-`put`.
+                    let mut order: Vec<(usize, usize)> = Vec::with_capacity(lru.len());
+                    while let Some((key, ())) = lru.pop_lru() {
+                        order.push(key);
+                    }
+                    order.retain(|k| graphs.contains_key(k));
+                    let mut untracked: Vec<(usize, usize)> = graphs
+                        .keys()
+                        .copied()
+                        .filter(|k| !order.contains(k))
+                        .collect();
+                    untracked.sort_unstable();
+                    order.extend(untracked);
+                    let (dropped, kept) = order.split_at(n.saturating_sub(keep));
+                    for k in dropped {
+                        graphs.remove(k);
+                    }
+                    for k in kept {
+                        lru.put(*k, ());
+                    }
+                    tracing::info!("draft graph cache: dropped {} of {} graphs", n.saturating_sub(keep), n);
+                }
+                match GraphExec::capture(stream, || {
                     self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)
-                })?;
-                e.insert(g);
-                newly_captured = true;
+                }) {
+                    Ok(g) => {
+                        g.launch(stream)?;
+                        graphs.insert(key, g);
+                        lru.put(key, ());
+                        newly_captured = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("draft graph capture failed ({}), dropping cached graphs and running this step without one", e);
+                        eng.stream.sync()?;
+                        graphs.clear();
+                        lru.clear();
+                        self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
+                    }
+                }
             }
-            graphs.get(&key).unwrap().launch(stream)?;
         }
         if prof && !prof_ops {
             let e1 = Event::new(true)?;

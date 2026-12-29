@@ -1,9 +1,10 @@
 //! Single-sequence Exact ZE DFlash-2 speculative stepping.
 
+use super::json_rows::GuardedTreeRows;
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
-use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
 use crate::radix::RadixKvManager;
@@ -57,7 +58,8 @@ pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
 
 /// Base maximum tree size for single-stream speculative verify.
 /// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
-/// and 12 at/above 128K so 480K-1M fits inside 1x 12-warp global KV group (1.0x HBM read).
+/// and 8 at/above 128K so 480K-1M fits inside 1x 8-warp global KV group (fast8)
+/// and avoids 12->16 GEMM padding across all 52 layers.
 pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     if is_mixed {
         if pos < 32768 { 16 } else { 12 }
@@ -66,7 +68,7 @@ pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     } else if pos < 131072 {
         24
     } else {
-        12
+        8
     }
 }
 
@@ -84,7 +86,7 @@ pub(super) fn adaptive_draft_k(
     let base_cap = if is_mixed {
         if pos >= 32_768 { 12 } else { 16 }
     } else if pos >= 131_072 {
-        12
+        8
     } else {
         16
     };
@@ -131,7 +133,7 @@ pub(super) fn step_single_spec(
     let mut prof_tree_n = 0usize;
     let mut prof_max_n = 0usize;
     let mut used_suffix = false;
-    let tree_opt: Option<DraftTree> = if seq.json_guard.enabled || seq.df_taps_seeded == 0 {
+    let tree_opt: Option<DraftTree> = if seq.df_taps_seeded == 0 {
         None
     } else if let Some(ref mut sf) = seq.suffix {
         if rem_ctx > 64 && seq.gen_tokens.len() + 64 <= seq.max_tokens {
@@ -172,13 +174,13 @@ pub(super) fn step_single_spec(
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
     let tree_opt = if tree_opt.is_some() {
         tree_opt
-    } else if !seq.json_guard.enabled && seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
+    } else if seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
         let rem_tokens = seq.max_tokens.saturating_sub(seq.gen_tokens.len());
         let draft_k = adaptive_draft_k(
             seq.gov.ema_committed, seq.pos, eng.backend.is_mixed(), rem_tokens, rem_ctx,
         );
         let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
-            if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > 2048 {
+            if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > DF_RING_CAP - 32 {
                 flush_hidraft_pending(eng, df, seq, true)?;
                 let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                 let st = df.hidraft_score_and_stage(
@@ -250,11 +252,16 @@ pub(super) fn step_single_spec(
         let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
+        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard, tok));
+        let (row_ids, row_vals) = guarded.as_ref().map_or((&ti[..], &tv[..]), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if use_ze {
-            verify_ze_tree(&tree, &ti, &tv, MAX_TOPK, seq.pos + 1, &seq.params)
+            verify_ze_tree(&tree, row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
         } else {
-            seq.planner.verify_tree(&tree, &ti, &tv, MAX_TOPK, &seq.params)
+            seq.planner.verify_tree(&tree, row_ids, row_vals, MAX_TOPK, &seq.params)
         };
+        if let Some(g) = &guarded {
+            g.check(&path)?;
+        }
         let n_keep = path.len();
 
         let is_contig = path.iter().enumerate().all(|(i, &p)| i == p);
@@ -318,6 +325,10 @@ pub(super) fn step_single_spec(
         }
         let prof_inject_ms = t_i.elapsed().as_secs_f64() * 1000.0;
         seq.df_taps_seeded += n_keep;
+        // Every branch above writes the ring: `inject_taps_deferred` /
+        // `inject_taps_ex` pass `write_ring == true`, and `inject_taps`
+        // always writes `df.ring_k`/`df.ring_v`.
+        seq.df_ring_seeded += n_keep;
         if prof {
             eprintln!(
                 "PROF_STEP pos={} tree={} maxn={} accept={} draft_ms={:.3} plan_ms={:.3} verify_ms={:.3} inject_ms={:.3}",
@@ -401,10 +412,12 @@ pub(super) fn step_single_spec(
             eng.stream.sync()?;
         }
         seq.df_taps_seeded += 1;
+        // Every branch above writes the ring (see the spec path above).
+        seq.df_ring_seeded += 1;
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;
-        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok)?;
+        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
         let lr = if need_lse { Some((ti.as_slice(), tv.as_slice(), eng.last_topk_lse[0])) } else { None };
@@ -423,8 +436,8 @@ mod tests {
         assert_eq!(adaptive_draft_k(2.8, 100, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(4.0, 100, false, 128, 1024), 12);
         assert_eq!(adaptive_draft_k(5.5, 100, false, 128, 1024), 16);
-        // Long context caps Q4TC at 12 (pos >= 131072) and MixedIq at 12 (pos >= 32768).
-        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 128, 1024), 12);
+        // Long context caps Q4TC at 8 (pos >= 131072) and MixedIq at 12 (pos >= 32768).
+        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(7.0, 32_768, true, 128, 1024), 12);
         // Remaining budget clamps down to nearest {4, 8, 12, 16}.
         assert_eq!(adaptive_draft_k(7.0, 100, false, 10, 1024), 8);
@@ -445,12 +458,12 @@ mod tests {
         assert_eq!(single_spec_base_max_n(true, 32767), 16);
         assert_eq!(single_spec_base_max_n(true, 32768), 12);
         assert_eq!(single_spec_base_max_n(true, 480_000), 12);
-        // Q4TC: 32 below 64K, 24 in [64K, 128K), 12 at/above 128K.
+        // Q4TC: 32 below 64K, 24 in [64K, 128K), 8 at/above 128K.
         assert_eq!(single_spec_base_max_n(false, 0), 32);
         assert_eq!(single_spec_base_max_n(false, 65535), 32);
         assert_eq!(single_spec_base_max_n(false, 65536), 24);
         assert_eq!(single_spec_base_max_n(false, 131071), 24);
-        assert_eq!(single_spec_base_max_n(false, 131072), 12);
-        assert_eq!(single_spec_base_max_n(false, 480_000), 12);
+        assert_eq!(single_spec_base_max_n(false, 131072), 8);
+        assert_eq!(single_spec_base_max_n(false, 480_000), 8);
     }
 }

@@ -6,7 +6,9 @@
 //! quadratic Jinja stalls. Public surface is re-exported here so callers
 //! keep using `crate::chat::*`.
 
+mod atem_grammar;
 mod atem_parser;
+mod atem_tags;
 mod control;
 mod json_guard;
 mod raw_turn_cache;
@@ -16,6 +18,8 @@ mod stream;
 mod template;
 
 #[allow(unused_imports)]
+pub use atem_grammar::{atem_grammar_enabled, build_atem_tool_grammar};
+#[allow(unused_imports)]
 pub use atem_parser::{parse_assistant_output_ex, parse_assistant_tokens_ex, ParsedAssistantOutput, ParsedToolCall};
 #[allow(unused_imports)]
 pub use control::{
@@ -24,12 +28,12 @@ pub use control::{
     MUSE_FALLBACK_START_ID,
 };
 #[allow(unused_imports)]
-pub use json_guard::FastJsonGuard;
+pub use json_guard::{FastJsonGuard, GrammarEngine};
 #[allow(unused_imports)]
 pub use raw_turn_cache::{
-    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint,
+    assistant_turn_key, canonical_assistant_turn_key,
     canonicalize_assistant_turn, canonicalize_tool_arguments, RawTurnCache, RawTurnEntry,
-    RAW_TURN_CACHE_MAX_ENTRIES, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
+    RawTurnKey, RAW_TURN_CACHE_MAX_ENTRIES, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
 };
 #[allow(unused_imports)]
 pub use stream::{MuseStreamParser, StreamDelta, StreamRecipient};

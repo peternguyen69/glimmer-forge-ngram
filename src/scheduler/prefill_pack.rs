@@ -125,6 +125,9 @@ pub(super) fn plan_tail_pass_with_ckpts(
 /// `df_taps_seeded == 0` on a subsequent pass: the first non-zero pass
 /// anchors `df_ring_start`, later passes only accumulate the count
 /// (first-wins on the ring start, never first-wins on losing the taps).
+/// Packed passes inject only tail-ring positions via `inject_taps`
+/// (which always writes `df.ring_k`/`df.ring_v`), so every counted row
+/// also increments `df_ring_seeded`.
 pub(super) fn note_packed_taps(seq: &mut ActiveSeq, first_injected: Option<usize>, count: usize) {
     if count == 0 {
         return;
@@ -135,6 +138,7 @@ pub(super) fn note_packed_taps(seq: &mut ActiveSeq, first_injected: Option<usize
         }
     }
     seq.df_taps_seeded += count;
+    seq.df_ring_seeded += count;
 }
 
 /// Save the turn checkpoint for every packed sequence whose `pos` has
@@ -154,7 +158,7 @@ fn save_packed_turn_ckpts(
             && turn_ckpt_target(&active[idx].prompt_tokens, eot, active[idx].cached_len)
                 == Some(active[idx].pos);
         if at_ckpt {
-            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true);
+            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true, false, false);
         }
     }
 }
@@ -479,6 +483,7 @@ pub(super) fn step_packed_prefill(
         } else {
             seq.df_ring_start = seq.prompt_len;
             seq.df_taps_seeded = 0;
+            seq.df_ring_seeded = 0;
         }
         seq.pos = seq.prompt_len;
         seq.prefill_done = true;
@@ -492,7 +497,7 @@ pub(super) fn step_packed_prefill(
         }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-        let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
+        let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
         seq.anchor = first;
         seq.first_emitted = true;
         let lr = if seq.logprobs_top_n.is_some() {
@@ -509,7 +514,7 @@ pub(super) fn step_packed_prefill(
     // generation-header snapshot.
     for &idx in &finishing {
         let seq = &active[idx];
-        if seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
+        if seq.cache_prompt && seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
             let _ = rkv.insert_prefix(
                 &mut eng.kv,
                 if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 {
@@ -534,7 +539,6 @@ pub(super) fn step_packed_prefill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::GlimmerEngine;
 
     fn meta_for(segments: &[PackSegment], page_offs: &[i32]) -> Vec<TokenMeta> {
         segments
@@ -601,7 +605,7 @@ mod tests {
         plan[0].start = 0;
         plan[1].start = 0;
         let meta = meta_for(&plan, &[0, 8]);
-        assert_eq!(GlimmerEngine::detect_kv_group_size(&meta), 16);
+        assert_eq!(crate::engine::detect_kv_group_size(&meta), 16);
     }
 
     #[test]
@@ -667,6 +671,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel::<StreamEvent>();
         let mut seq = ActiveSeq {
             req_id: 1, swa_slot: 0, dflash_slot: Some(0), df_ring_start: 0, df_taps_seeded: 0,
+            df_ring_seeded: 0,
             df_wait_steps: 0, df_tenure_steps: 0, df_ema: 2.5, hidraft_enabled: false,
             hidraft_base: None, hidraft_tail: Vec::new(), hidraft_pending_bytes: 0,
             hidraft_pending_off: 0, hidraft_staged_len: 0, hidraft_planned_pages: Vec::new(),
@@ -679,18 +684,20 @@ mod tests {
             stop_strings: Vec::new(), json_guard: FastJsonGuard::new(false), suffix: None,
             planner: HybridDraftPlanner::new(1), gov: SpecGovernor::default(), tx,
             t_submit: Instant::now(), t_admit: Instant::now(), prefill_start: Instant::now(),
-            return_progress: false, t_first_tok: None, spec_steps: 0, spec_accepted: 0,
+            return_progress: false, ignore_eos: false, cache_prompt: true,
+            t_first_tok: None, spec_steps: 0, spec_accepted: 0,
             spec_draft: 0, spec_draft_acc: 0, seen_thinking_switch: false, started_in_thinking: true,
             stopped_by_emit: false, errored: false, first_emitted: false,
         };
         note_packed_taps(&mut seq, None, 0);
         assert_eq!(seq.df_taps_seeded, 0);
+        assert_eq!(seq.df_ring_seeded, 0);
         // Subsequent pass with taps upgrades a zero-seeded sequence.
         note_packed_taps(&mut seq, Some(100), 16);
-        assert_eq!((seq.df_ring_start, seq.df_taps_seeded), (100, 16));
+        assert_eq!((seq.df_ring_start, seq.df_taps_seeded, seq.df_ring_seeded), (100, 16, 16));
         // Later passes accumulate without moving the ring start.
         note_packed_taps(&mut seq, Some(200), 8);
-        assert_eq!((seq.df_ring_start, seq.df_taps_seeded), (100, 24));
+        assert_eq!((seq.df_ring_start, seq.df_taps_seeded, seq.df_ring_seeded), (100, 24, 24));
     }
 
     #[test]

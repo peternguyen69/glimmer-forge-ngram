@@ -23,6 +23,7 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         dflash_slot: None,
         df_ring_start: 0,
         df_taps_seeded: 0,
+        df_ring_seeded: 0,
         df_wait_steps: 0,
         df_tenure_steps: 0,
         df_ema: 2.5,
@@ -62,6 +63,8 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         t_admit: Instant::now(),
         prefill_start: Instant::now(),
         return_progress: false,
+        ignore_eos: false,
+        cache_prompt: true,
         t_first_tok: None,
         spec_steps: 0,
         spec_accepted: 0,
@@ -112,6 +115,7 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     let pb_s = prefill_boundary_cap(&seq_s, 64, eot);
     assert_eq!(pb_s.cap, 1168 - 1130);
     assert!(pb_s.is_boundary && pb_s.is_turn_ckpt);
+    assert!(pb_s.is_system_end);
 
     // Vision end boundary aligns down to 16 tokens.
     let (mut seq_v, _rx3) = test_seq(toks, 100);
@@ -130,6 +134,39 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     // (104 + 20 + 1) / 16 * 16 = 112 -> cap = 12.
     assert_eq!(pb_v.cap, 12);
     assert!(pb_v.is_boundary);
+}
+
+/// A message of any length after a long system prompt must leave a snapshot that contains no token of that message.
+#[test]
+fn system_prompt_end_is_saved_before_a_message_of_any_length() {
+    let eot = 999u32;
+    for sys_len in 1200..1216usize {
+        for msg_len in 1..40usize {
+            let mut toks = vec![10u32; sys_len];
+            toks.push(eot);
+            toks.extend(vec![20u32; 3 + msg_len]); // message header and text
+            toks.extend([eot, 1, 2, 3, 4, 5]);
+            let (mut seq, _rx) = test_seq(toks, 0);
+            let mut saved = Vec::new();
+            while seq.pos < seq.prompt_len {
+                let pb = prefill_boundary_cap(&seq, 1024, eot);
+                seq.turn_ckpt_saved |= pb.save_turn_ckpt_now;
+                seq.pos += pb.cap;
+                if pb.is_boundary {
+                    saved.push((seq.pos, pb.is_system_end));
+                    seq.turn_ckpt_saved |= pb.is_turn_ckpt;
+                }
+            }
+            let want = (sys_len + 1) / 16 * 16;
+            assert!(saved.contains(&(want, true)), "system {sys_len} message {msg_len}: {saved:?}");
+            assert!(seq.turn_ckpt_saved);
+        }
+    }
+    // The end of a later message belongs to one conversation only.
+    let mut toks = vec![10u32; 1200];
+    (toks[600], toks[1100]) = (eot, eot);
+    let pb = prefill_boundary_cap(&test_seq(toks, 1000).0, 1024, eot);
+    assert_eq!((pb.cap, pb.is_boundary, pb.is_system_end), (1088 - 1000, true, false));
 }
 
 #[test]
@@ -410,7 +447,10 @@ fn final_stop_tap_flush_gate_cases() {
     seq.history.pop();
 
     seq.turn_ckpt_saved = true;
-    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    // Full assistant-reply history is cached at finish_seq even when a
+    // pre-<|eot|> turn checkpoint was already saved, so the final stop
+    // token tap must still be flushed.
+    assert!(needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
     seq.turn_ckpt_saved = false;
 
     seq.hidraft_staged_len = 64;
@@ -433,4 +473,29 @@ fn vis_cache_drops_only_the_least_recently_used_image() {
     cache.insert(1000, img());
     assert!(cache.get(1).is_none());
     assert!(cache.get(0).is_some() && cache.get(2).is_some() && cache.get(1000).is_some());
+}
+
+#[test]
+fn vis_cache_enforces_byte_budget_and_tracks_bytes() {
+    use super::admission::VisCache;
+    // Verify exact byte tracking across insert, miss, and key replacement.
+    let small = |n_u16: usize| {
+        Arc::new(EncodedImage {
+            n_tokens: 1,
+            grid_w: 2,
+            grid_h: 2,
+            content_hash: 0,
+            token_ids: vec![-1, -2],
+            embds_f16: vec![0u16; n_u16],
+        })
+    };
+    let mut cache = VisCache::default();
+    assert_eq!(cache.total_bytes(), 0);
+    cache.insert(1, small(10));
+    assert_eq!(cache.total_bytes(), 10 * 2 + 2 * 4);
+    assert!(cache.get(999).is_none()); // miss must not crash or alter bytes
+    assert_eq!(cache.total_bytes(), 10 * 2 + 2 * 4);
+    // Replace existing key updates total_bytes cleanly.
+    cache.insert(1, small(4));
+    assert_eq!(cache.total_bytes(), 4 * 2 + 2 * 4);
 }
