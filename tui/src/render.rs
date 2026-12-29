@@ -170,8 +170,11 @@ fn speed_row(name: &str, d: &VecDeque<Entry>, detail: String, show_n: bool) -> S
 fn speeds(st: &State, width: usize) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     match (st.live.ok, live_gen_tps(&st.live)) {
-        (true, Some(t)) => out.push(format!("{DIM}now            {GREEN}{BOLD}{t:.1} tok/s{RESET}{DIM}  ({} decoding){RESET}",
-            st.live.active)),
+        (true, Some(t)) => {
+            let (decoding, _) = phase_counts(st);
+            out.push(format!("{DIM}now            {GREEN}{BOLD}{t:.1} tok/s{RESET}{DIM}  ({} decoding){RESET}",
+                if decoding > 0 { decoding } else { st.live.active as usize }))
+        }
         (true, None) => out.push(format!("{DIM}now            idle{RESET}")),
         _ => out.push(format!("{DIM}now            – (metrics off){RESET}")),
     }
@@ -265,31 +268,65 @@ fn slots(st: &State, width: usize, max_rows: usize) -> Vec<String> {
     panel(&title, items, width)
 }
 
+/// Phase split from per-slot log-line tracking: `prefill_ms: None` means the
+/// slot is still prefill-ing, `Some` means it has started decoding. Falls back
+/// to (None, None) when log parsing has no live slots (e.g. attached mid-run),
+/// so callers can fall back to the server's aggregate `active_seqs`.
+fn phase_counts(st: &State) -> (usize, usize) {
+    if st.slot_live.is_empty() {
+        return (0, 0);
+    }
+    let decoding = st.slot_live.values().filter(|v| v.prefill_ms.is_some()).count();
+    (decoding, st.slot_live.len() - decoding)
+}
+
 fn status_line(st: &State, cfg: &Config) -> Vec<String> {
     let l = &st.live;
     let mut out = vec![if !l.ok {
         format!("{DIM} ● waiting for server on {}…{RESET}", cfg.url)
-    } else if l.active > 0 {
-        let mut s = format!("{GREEN} ● {RESET}{BOLD}decoding ×{}{RESET}", l.active);
-        if let Some(t) = live_gen_tps(l) {
-            s += &format!("{DIM}  ·  {GREEN}{t:.1} decode tok/s{RESET}");
-        }
-        if let Some(t) = live_prompt_tps(l) {
-            s += &format!("{DIM}  ·  {YELLOW}{t:.1} prefill tok/s{RESET}");
-        }
-        if l.waiting > 0 { s += &format!("{DIM}  ·  {} waiting{RESET}", l.waiting); }
-        s += &format!("{DIM}   {} of {} busy · {}{RESET}", l.active, l.max_slots.max(1), l.model);
-        s
-    } else if l.waiting > 0 {
-        let mut s = format!("{YELLOW} ● {RESET}{BOLD}prefill queue ×{}{RESET}", l.waiting);
-        if let Some(t) = live_prompt_tps(l) {
-            s += &format!("{DIM}  ·  {YELLOW}{t:.1} prefill tok/s{RESET}");
-        }
-        s += &format!("{DIM}   waiting for a free slot · {}{RESET}", l.model);
-        s
     } else {
-        format!("{GREY} ● {RESET}{BOLD}idle{RESET}{DIM}   {} slots free · {}{RESET}",
-            l.max_slots.max(1), l.model)
+        let (decoding, prefilling) = phase_counts(st);
+        if decoding + prefilling > 0 {
+            let mut s = if decoding > 0 {
+                format!("{GREEN} ● {RESET}{BOLD}decoding ×{decoding}{RESET}")
+            } else {
+                format!("{YELLOW} ● {RESET}{BOLD}prefilling ×{prefilling}{RESET}")
+            };
+            if decoding > 0 && prefilling > 0 {
+                s += &format!("{DIM} · {YELLOW}prefilling ×{prefilling}{RESET}");
+            }
+            if let Some(t) = live_gen_tps(l) {
+                s += &format!("{DIM}  ·  {GREEN}{t:.1} decode tok/s{RESET}");
+            }
+            if let Some(t) = live_prompt_tps(l) {
+                s += &format!("{DIM}  ·  {YELLOW}{t:.1} prefill tok/s{RESET}");
+            }
+            if l.waiting > 0 { s += &format!("{DIM}  ·  {} waiting{RESET}", l.waiting); }
+            s += &format!("{DIM}   {} of {} busy · {}{RESET}", l.active, l.max_slots.max(1), l.model);
+            s
+        } else if l.active > 0 {
+            // Log parsing has no live slots yet: report the aggregate only.
+            let mut s = format!("{GREEN} ● {RESET}{BOLD}busy ×{}{RESET}", l.active);
+            if let Some(t) = live_gen_tps(l) {
+                s += &format!("{DIM}  ·  {GREEN}{t:.1} decode tok/s{RESET}");
+            }
+            if let Some(t) = live_prompt_tps(l) {
+                s += &format!("{DIM}  ·  {YELLOW}{t:.1} prefill tok/s{RESET}");
+            }
+            if l.waiting > 0 { s += &format!("{DIM}  ·  {} waiting{RESET}", l.waiting); }
+            s += &format!("{DIM}   {} of {} busy · {}{RESET}", l.active, l.max_slots.max(1), l.model);
+            s
+        } else if l.waiting > 0 {
+            let mut s = format!("{YELLOW} ● {RESET}{BOLD}prefill queue ×{}{RESET}", l.waiting);
+            if let Some(t) = live_prompt_tps(l) {
+                s += &format!("{DIM}  ·  {YELLOW}{t:.1} prefill tok/s{RESET}");
+            }
+            s += &format!("{DIM}   waiting for a free slot · {}{RESET}", l.model);
+            s
+        } else {
+            format!("{GREY} ● {RESET}{BOLD}idle{RESET}{DIM}   {} slots free · {}{RESET}",
+                l.max_slots.max(1), l.model)
+        }
     }];
     if !st.vision_state.is_empty() {
         out.push(format!("{DIM}vision: {}{RESET}", st.vision_state));
