@@ -179,7 +179,6 @@ struct Live {
     max_slots: u64,
     active: u64,
     waiting: u64,
-    requests: u64,
     prompt_total: u64,
     cached_total: u64,
     gen_total: u64,
@@ -444,6 +443,24 @@ fn json_num(body: &str, key: &str) -> Option<f64> {
     rest[colon..end].parse().ok()
 }
 
+/// Parse one sample from a Prometheus text-exposition body: matches a line
+/// starting with `name` (optionally followed by `{labels}`) and returns its
+/// trailing value. `/metrics` switched from JSON to Prometheus in v0.3.5.
+fn prom_num(body: &str, name: &str) -> Option<f64> {
+    for line in body.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(name) else { continue };
+        if !matches!(rest.chars().next(), Some('{') | Some(' ') | Some('\t')) {
+            continue; // e.g. "name_bucket" when looking for "name"
+        }
+        let val = rest.rsplit_once(' ')?.1;
+        return val.parse().ok();
+    }
+    None
+}
+
 fn json_str(body: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     let rest = body.get(body.find(&pat)? + pat.len()..)?;
@@ -481,19 +498,15 @@ fn poll_metrics(st: &Arc<Mutex<State>>, cfg: &Config) {
             l.max_slots = json_num(&health, "max_slots").unwrap_or(0.0) as u64;
             l.active = json_num(&health, "active_seqs").unwrap_or(0.0) as u64;
             if let Some(metrics) = http_get(&cfg.url, "/metrics") {
-                l.waiting = json_num(&metrics, "waiting_seqs").unwrap_or(0.0) as u64;
-                l.requests = json_num(&metrics, "requests_total").unwrap_or(0.0) as u64;
-                l.prompt_total = json_num(&metrics, "prompt_tokens_total").unwrap_or(0.0) as u64;
-                l.cached_total = json_num(&metrics, "cached_tokens_total").unwrap_or(0.0) as u64;
-                l.gen_total = json_num(&metrics, "gen_tokens_total").unwrap_or(0.0) as u64;
-                l.spec_steps = json_num(&metrics, "spec_steps_total").unwrap_or(0.0) as u64;
-                l.spec_accepted = json_num(&metrics, "spec_accepted_total").unwrap_or(0.0) as u64;
-                l.spec_draft_total = json_num(&metrics, "spec_draft_total").unwrap_or(0.0) as u64;
-                l.spec_draft_acc = json_num(&metrics, "spec_draft_accepted").unwrap_or(0.0) as u64;
-                l.spec_avg = json_num(&metrics, "spec_avg_tok_per_step").unwrap_or(0.0);
-                if l.max_slots == 0 {
-                    l.max_slots = json_num(&metrics, "max_slots").unwrap_or(0.0) as u64;
-                }
+                l.waiting = prom_num(&metrics, "vllm:num_requests_waiting").unwrap_or(0.0) as u64;
+                l.prompt_total = prom_num(&metrics, "vllm:prompt_tokens_total").unwrap_or(0.0) as u64;
+                l.cached_total = prom_num(&metrics, "vllm:prefix_cache_hits_total").unwrap_or(0.0) as u64;
+                l.gen_total = prom_num(&metrics, "vllm:generation_tokens_total").unwrap_or(0.0) as u64;
+                l.spec_steps = prom_num(&metrics, "forge_spec_steps_total").unwrap_or(0.0) as u64;
+                l.spec_accepted = prom_num(&metrics, "forge_spec_accepted_total").unwrap_or(0.0) as u64;
+                l.spec_draft_total = prom_num(&metrics, "forge_spec_draft_total").unwrap_or(0.0) as u64;
+                l.spec_draft_acc = prom_num(&metrics, "forge_spec_draft_accepted").unwrap_or(0.0) as u64;
+                l.spec_avg = prom_num(&metrics, "forge_spec_avg_tok_per_step").unwrap_or(0.0);
             }
             next = Some(l);
         }

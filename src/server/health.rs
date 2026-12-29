@@ -418,6 +418,22 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     );
     write_sample(
         &mut out,
+        "forge_spec_draft_total",
+        "counter",
+        "Total draft tokens proposed by the drafter.",
+        None,
+        m.spec_draft_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_spec_draft_accepted",
+        "counter",
+        "Total draft tokens accepted by the target model.",
+        None,
+        m.spec_draft_accepted.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
         "forge_vram_used_bytes",
         "gauge",
         "GPU VRAM used in bytes.",
