@@ -50,7 +50,15 @@ Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimm
 
 **Portable exe** — download `glimmer-forge-v0.3.5-win-x64-sm86.tui.zip` plus `SHA256SUMS.txt` from our [release](https://github.com/peternguyen69/glimmer-forge-ngram/releases/tag/fork-v0.3.5). It bundles `glimmer-forge.exe`, `glimmer-tui.exe`, the CUDA 13.1 runtime DLLs (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`), and this README — no CUDA Toolkit install needed on Windows, just an NVIDIA driver.
 
-**From source** — requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. Clone *this* fork and run `cargo build --release` once — `tui` is a workspace member, so it produces both executables. (The harmless "profiles for the non root package will be ignored" warning is just about profile settings in `tui/Cargo.toml`.)
+**From source** — requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. On Windows, first enter a DevShell so `nvcc` and the MSVC toolchain are on `PATH` (PowerShell):
+
+```powershell
+$vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+```
+
+Then clone *this* fork and run `cargo build --release` once — `tui` is a workspace member, so it produces both executables. (The harmless "profiles for the non root package will be ignored" warning is just about profile settings in `tui/Cargo.toml`.)
 
 ## Launch
 
