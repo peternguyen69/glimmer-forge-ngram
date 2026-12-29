@@ -17,3 +17,6 @@ Thumbs.db
 
 # Fork release packs (packed locally, not versioned)
 release-artifacts/
+
+# Local-only working notes (hermes env, build quirks)
+LOCAL-NOTES.md
