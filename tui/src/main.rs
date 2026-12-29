@@ -426,6 +426,26 @@ mod tests {
         let st = st.lock().unwrap();
         assert_eq!(st.slot_live.get(&4).unwrap().prefill_ms, Some(1234.5));
     }
+
+    #[test]
+    fn prom_num_reads_prometheus_samples() {
+        let body = "# HELP vllm:prompt_tokens_total prompt tokens\n\
+                    # TYPE vllm:prompt_tokens_total counter\n\
+                    vllm:prompt_tokens_total{model_name=\"muse\"} 12345\n\
+                    vllm:prefix_cache_hits_total{model_name=\"muse\"} 9876\n\
+                    forge_spec_steps_total 42\n\
+                    forge_spec_draft_total 201\n\
+                    forge_spec_draft_accepted 1352\n\
+                    forge_spec_avg_tok_per_step 6.71\n\
+                    forge_spec_draft_total_bucket{le=\"+Inf\"} 1\n";
+        assert_eq!(prom_num(body, "vllm:prompt_tokens_total"), Some(12345.0));
+        assert_eq!(prom_num(body, "vllm:prefix_cache_hits_total"), Some(9876.0));
+        assert_eq!(prom_num(body, "forge_spec_steps_total"), Some(42.0));
+        assert_eq!(prom_num(body, "forge_spec_draft_total"), Some(201.0));
+        assert_eq!(prom_num(body, "forge_spec_draft_accepted"), Some(1352.0));
+        assert_eq!(prom_num(body, "forge_spec_avg_tok_per_step"), Some(6.71));
+        assert_eq!(prom_num(body, "vllm:missing"), None);
+    }
 }
 
 // ---------------------------------------------------------------- http
