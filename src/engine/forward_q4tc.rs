@@ -134,7 +134,7 @@ impl GlimmerEngine {
             tap_t0,
             skip_attn,
         };
-        self.scratch.engram_prep(m, self.stream.raw)?;
+        self.scratch.engram_prefetch_start(m)?;
         self.enqueue_q4tc_layers(&ctx)?;
             if logit_rows > 0 {
                 // The final layer fused the output_norm quantization into

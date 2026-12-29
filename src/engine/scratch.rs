@@ -71,10 +71,24 @@ pub struct ScratchArena {
     pub w8a8_c_i32: Option<DevBuf>,     // 84 MiB tiled int32 accum
     pub w8a8_c_budget: usize,
     // Layer-1 Engram graft (optional; see src/engram.rs). Staging is
-    // [max_batch, 6144] f32 rows, host-filled by `engram_prep`.
+    // [max_batch, 6144] f32 rows, filled by a helper thread from
+    // `engram_prefetch_start` and joined at layer 1.
     pub engram: Option<std::sync::Mutex<crate::engram::EngramGraft>>,
     pub engram_e_pin: Option<PinnedBuf>,
     pub engram_e_dev: Option<DevBuf>,
+    pub engram_prefetch: std::sync::Mutex<Option<PrefetchGuard>>,
+}
+
+/// JoinHandle for an in-flight engram prefetch helper; dropping it joins
+/// the thread, so a stale handle can never outlive the pinned buffer it
+/// fills. Mirrors b-line's `engram_prefetch_join()` at forward entry.
+struct PrefetchGuard(Option<std::thread::JoinHandle<anyhow::Result<()>>>);
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl ScratchArena {
@@ -153,6 +167,7 @@ impl ScratchArena {
             w8a8_c_budget: 0,
             engram: None,
             engram_e_pin: None,
+            engram_prefetch: std::sync::Mutex::new(None),
             engram_e_dev: None,
         };
         let mut arena = arena;
@@ -274,19 +289,54 @@ impl ScratchArena {
         g.lock().unwrap().observe(&toks, metas);
     }
 
-    /// Gather observed positions' table rows into the staging pin buffer
-    /// and upload it; called once per forward before the layer loop.
-    pub fn engram_prep(&self, m: usize, stream: *mut c_void) -> Result<()> {
-        let (Some(g), Some(pin), Some(dev)) = (&self.engram, &self.engram_e_pin, &self.engram_e_dev)
+    /// Snapshot the observed hash ids and spawn a helper thread to fill the
+    /// pinned staging buffer; the main thread enqueues layers while it reads
+    /// rows (b-line's `engram_prefetch_start`). Joining any previous helper
+    /// first, so the pin is never written while a prior copy could read it.
+    pub fn engram_prefetch_start(&self, m: usize) -> Result<()> {
+        let Some(pin) = &self.engram_e_pin else { return Ok(()); };
+        {
+            let mut slot = self.engram_prefetch.lock().unwrap();
+            *slot = None; // Drop joins any previous helper.
+        }
+        let Some(g) = &self.engram else { return Ok(()); };
+        let (reader, pending) = {
+            let mut g = g.lock().unwrap();
+            g.take_prefetch()
+        };
+        if m == 0 || pending.is_empty() {
+            return Ok(());
+        }
+        let base_addr = pin.ptr as usize;
+        let handle = std::thread::spawn(move || {
+            crate::engram::fill_rows(&reader, &pending, base_addr as *mut f32)
+        });
+        let mut slot = self.engram_prefetch.lock().unwrap();
+        *slot = Some(PrefetchGuard(Some(handle)));
+        Ok(())
+    }
+
+    /// Join the prefetch helper and upload its staging buffer (async on
+    /// `stream`); called at the top of layer 1, before `engram_apply`.
+    pub fn engram_prefetch_join(&self, m: usize, stream: *mut c_void) -> Result<()> {
+        let (Some(_g), Some(pin), Some(dev)) =
+            (&self.engram, &self.engram_e_pin, &self.engram_e_dev)
         else {
             return Ok(());
         };
-        {
-            let mut g = g.lock().unwrap();
-            g.prep(pin)?;
-            dev.copy_from_pinned_async(pin, m * crate::engram::D_ENGRAM * 4, stream)?;
+        let guard = {
+            let mut slot = self.engram_prefetch.lock().unwrap();
+            slot.take()
+        };
+        let handle = guard.and_then(|mut g| g.0.take());
+        if let Some(handle) = handle {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(anyhow::anyhow!("engram prefetch thread panicked")),
+            }
         }
-        Ok(())
+        dev.copy_from_pinned_async(pin, m * crate::engram::D_ENGRAM * 4, stream)
     }
 
     /// Launch the graft kernel at the top of layer 1; no-op without a graft.

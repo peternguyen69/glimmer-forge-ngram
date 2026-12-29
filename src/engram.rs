@@ -20,6 +20,7 @@ use safetensors::SafeTensors;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer as HfTokenizer;
 
 /// Offset read on both platforms (the Python reader uses `os.pread`).
@@ -51,7 +52,6 @@ pub const D_HIDDEN: usize = 6656;
 pub const D_ENGRAM: usize = 6144;
 pub const N_ROWS_PER_POS: usize = 24;
 const MAX_BRIDGES: usize = 64;
-const LRU_ROWS: usize = 32768;
 
 fn e4_lut() -> [f32; 256] {
     let mut out = [0f32; 256];
@@ -161,14 +161,30 @@ impl Bridge {
     }
 }
 
-struct TableReader {
+struct CacheInner {
+    map: FxHashMap<u32, Vec<f32>>,
+    order: VecDeque<u32>,
+}
+
+pub(crate) struct TableReader {
     file: File,
     w_off: u64,
     s_off: u64,
     e4: [f32; 256],
     e8: [f32; 256],
-    cache: FxHashMap<u32, Vec<f32>>,
-    order: VecDeque<u32>,
+    // Behind its own lock so a prefetch helper thread can read rows while the
+    // main thread enqueues layers. The lock is only held around map ops, never
+    // across a disk read (see `row`).
+    cache: Mutex<CacheInner>,
+    cap: usize,
+}
+
+fn cache_cap() -> usize {
+    std::env::var("GLIMMER_ENGRAM_CACHE_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(262_144) // 256 MiB of dequantized rows (was 32,768 / 32 MiB)
 }
 
 impl TableReader {
@@ -196,21 +212,29 @@ impl TableReader {
             s_off: off("layers.1.engram.embed.scale")?,
             e4: e4_lut(),
             e8: e8_lut(),
-            cache: FxHashMap::default(),
-            order: VecDeque::new(),
+            cache: Mutex::new(CacheInner { map: FxHashMap::default(), order: VecDeque::new() }),
+            cap: cache_cap(),
         })
     }
 
-    fn row(&mut self, id: u32) -> Vec<f32> {
-        if let Some(v) = self.cache.get(&id) {
-            self.order.retain(|&x| x != id);
-            self.order.push_back(id);
-            return v.clone();
+    /// Read + dequantize one row. Lock is held only for map lookup/insert;
+    /// the disk reads happen unlocked so concurrent gathers don't serialize
+    /// on I/O (a duplicate miss just does the read twice, harmless).
+    fn row(&self, id: u32) -> Result<Vec<f32>> {
+        {
+            let mut c = self.cache.lock().unwrap();
+            if let Some(v) = c.map.get(&id).cloned() {
+                c.order.retain(|&x| x != id);
+                c.order.push_back(id);
+                return Ok(v);
+            }
         }
         let mut w = [0u8; 256];
         let mut s = [0u8; 8];
-        read_at_exact(&self.file, &mut w, self.w_off + id as u64 * 256).expect("engram row weight read");
-        read_at_exact(&self.file, &mut s, self.s_off + id as u64 * 8).expect("engram row scale read");
+        read_at_exact(&self.file, &mut w, self.w_off + id as u64 * 256)
+            .context("engram row weight read")?;
+        read_at_exact(&self.file, &mut s, self.s_off + id as u64 * 8)
+            .context("engram row scale read")?;
         let mut v = Vec::with_capacity(256);
         for (chunk, &scale) in w.chunks_exact(32).zip(s.iter()) {
             let sc = self.e8[scale as usize];
@@ -218,15 +242,36 @@ impl TableReader {
                 v.push(self.e4[b as usize] * sc);
             }
         }
-        if self.cache.len() >= LRU_ROWS {
-            if let Some(old) = self.order.pop_front() {
-                self.cache.remove(&old);
+        let mut c = self.cache.lock().unwrap();
+        if c.map.len() >= self.cap {
+            if let Some(old) = c.order.pop_front() {
+                c.map.remove(&old);
             }
         }
-        self.cache.insert(id, v.clone());
-        self.order.push_back(id);
-        v
+        c.map.insert(id, v.clone());
+        c.order.push_back(id);
+        Ok(v)
     }
+}
+
+/// Gather rows for every observed position into the staging pin buffer.
+/// Runs on a helper thread from `take_prefetch`; the main thread only waits
+/// for it at layer 1 (`engram_prefetch_join`).
+pub fn fill_rows(reader: &TableReader, pending: &[Option<[u32; N_ROWS_PER_POS]>], base: *mut f32) -> Result<()> {
+    for (idx, entry) in pending.iter().enumerate() {
+        let row = unsafe { base.add(idx * D_ENGRAM) };
+        let Some(hids) = entry else {
+            unsafe { std::ptr::write_bytes(row, 0, D_ENGRAM) };
+            continue;
+        };
+        for (h, &id) in hids.iter().enumerate() {
+            let v = reader.row(id)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), row.add(h * 256), 256);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct EngramGraft {
@@ -239,7 +284,7 @@ pub struct EngramGraft {
     w_val: DevBuf,
     w_key: DevBuf,
     gate_bias: f32,
-    reader: TableReader,
+    reader: Arc<TableReader>,
     primes: Vec<i64>,
     offsets: Vec<i64>,
     mult: [u64; 4],
@@ -431,7 +476,7 @@ impl EngramGraft {
             w_val,
             w_key,
             gate_bias,
-            reader,
+            reader: Arc::new(reader),
             primes,
             offsets,
             mult,
@@ -516,24 +561,13 @@ impl EngramGraft {
         }
     }
 
-    /// Gather rows for every observed position into the staging pin buffer.
-    pub fn prep(&mut self, pin: &PinnedBuf) -> Result<()> {
-        let base = pin.ptr as *mut f32;
-        for (idx, entry) in self.pending.iter().enumerate() {
-            let row = unsafe { base.add(idx * D_ENGRAM) };
-            let Some(hids) = entry else {
-                unsafe { std::ptr::write_bytes(row, 0, D_ENGRAM) };
-                continue;
-            };
-            for (h, &id) in hids.iter().enumerate() {
-                let v = self.reader.row(id);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(v.as_ptr(), row.add(h * 256), 256);
-                }
-            }
-        }
+    /// Snapshot the pending hash ids (computed by `observe`) plus a handle to
+    /// the row table, for a helper thread to gather rows while the main
+    /// thread enqueues layers. Records `last_prep_m` here (what `apply`
+    /// checks) so the worker only has to fill the pinned buffer.
+    pub fn take_prefetch(&mut self) -> (Arc<TableReader>, Vec<Option<[u32; N_ROWS_PER_POS]>>) {
         self.last_prep_m = self.pending_m;
-        Ok(())
+        (self.reader.clone(), std::mem::take(&mut self.pending))
     }
 
     pub fn apply(

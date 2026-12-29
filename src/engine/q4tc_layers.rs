@@ -13,6 +13,7 @@ impl GlimmerEngine {
         for il in 0..ctx.cfg.n_layer {
 
                 if il == 1 {
+                    self.scratch.engram_prefetch_join(ctx.m, self.stream.raw)?;
                     self.scratch.engram_apply(self.scratch.residual.ptr, ctx.m, self.stream.raw);
                 }
                 let layer = &ctx.weights.layers[il];
