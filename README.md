@@ -11,12 +11,12 @@ Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-f
 
 | File | Kind | Source |
 |---|---|---|
-| `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | file | Upstream releases' model pack (link in upstream README) |
-| `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | file | Same |
-| `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | file | Same |
-| `Muse-Glimmer-1.5-30B-uncensored-lora-F16.gguf` | file | Profile 3 LoRA (upstream README, Profile 3) |
-| `muse_engram_l1_graft_v3.safetensors` | file | Adapter repo above |
-| **Tables folder** | **folder** | `ds41-engram-l1` — contains `engram-L1.json`, donor `tokenizer.json`, and the Layer-1 shard (e.g. `engram-L1.safetensors`); see b-line issue [#94](https://github.com/nxtlvlyt/b-line/issues/94) |
+| `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | file | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (Meta official, Q4_K) |
+| `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | file | Same repo (Meta DFlash-2 drafter) |
+| `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | file | Same repo (vision projector) |
+| `Muse-Glimmer-1.5-30B-uncensored-lora-F16.gguf` | file | [spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF](https://huggingface.co/spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF) (Spellbreak F16 LoRA) |
+| `muse_engram_l1_graft_v3.safetensors` | file | [nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3) |
+| **Tables folder** | **folder** | `ds41-engram-l1` — DeepSeek-V4.1 Layer-1 shard folder containing `engram-L1.json`, donor `tokenizer.json`, and the Layer-1 shard (e.g. `engram-L1.safetensors`); layout per [b-line issue #94](https://github.com/nxtlvlyt/b-line/issues/94) |
 
 ## Build / get the executables
 
