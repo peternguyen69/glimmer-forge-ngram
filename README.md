@@ -1,4 +1,4 @@
-# glimmer-forge — fork (TUI + Engram L1 graft)
+# Muse Glimmer 1.5 Q4_K on a single RTX 3090 — 1M context, TUI dashboard, DeepSeek Engram graft
 
 Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) at **v0.3.5** (the engine, HTTP API, profiles, and build instructions all live upstream — this README only adds what's ours).
 
@@ -45,3 +45,15 @@ Replace `<MODELS>` and `<TABLES>` with your own folders. All flags except `--eng
 ## License and Attributions
 
 Licensed under the MIT License; see [LICENSE](LICENSE). `src/planner.rs` adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in [NOTICE](NOTICE).
+
+## Thank you
+
+This fork stands on a lot of other people's work — thank you to:
+
+- **[ApatheticMioz / glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge)** — the engine itself, profiles, and CUDA kernels we forked and merged forward.
+- **[meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)** — the Meta official Q4_K model, DFlash-2 drafter, and mmproj.
+- **[Spellbreak](https://huggingface.co/spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF)** — the F16 uncensored LoRA.
+- **[nxtlvltech](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3)** — the Engram L1 graft V3 adapter this port is built around.
+- **[nxtlvlyt / b-line](https://github.com/nxtlvlyt/b-line)** — the reference implementation the graft was ported from.
+- **DeepSeek** — for V4.1, whose Layer-1 engram tables make the graft possible.
+- And everyone upstream whose work is credited in [NOTICE](NOTICE): OrtariaCore, fjlmcm, lxe, ashhalliants, ggml-org, turboderp, and oscarsantanaarias.
