@@ -162,7 +162,10 @@ impl Bridge {
 }
 
 struct CacheInner {
-    map: FxHashMap<u32, Vec<f32>>,
+    // Raw table rows: 256 B weight + 8 B scale, dequantized on use. Caching
+    // bytes (not f32) makes the same RAM hold ~4x as many rows (b-line does
+    // the same; its RowCache is GiB-budgeted on 264 B rows).
+    map: FxHashMap<u32, Box<[u8; 264]>>,
     order: VecDeque<u32>,
 }
 
@@ -184,7 +187,7 @@ fn cache_cap() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(262_144) // 256 MiB of dequantized rows (was 32,768 / 32 MiB)
+        .unwrap_or(4_194_304) // ~1.1 GiB of 264 B rows
 }
 
 impl TableReader {
@@ -217,61 +220,84 @@ impl TableReader {
         })
     }
 
-    /// Read + dequantize one row. Lock is held only for map lookup/insert;
-    /// the disk reads happen unlocked so concurrent gathers don't serialize
-    /// on I/O (a duplicate miss just does the read twice, harmless).
-    fn row(&self, id: u32) -> Result<Vec<f32>> {
+    /// Fetch one raw row (256 B weight + 8 B scale). Lock is held only for
+    /// map lookup/insert; the disk reads happen unlocked so concurrent
+    /// gathers don't serialize on I/O (a duplicate miss just reads twice).
+    fn row_bytes(&self, id: u32) -> Result<[u8; 264]> {
         {
             let mut c = self.cache.lock().unwrap();
             if let Some(v) = c.map.get(&id).cloned() {
                 c.order.retain(|&x| x != id);
                 c.order.push_back(id);
-                return Ok(v);
+                return Ok(*v);
             }
         }
-        let mut w = [0u8; 256];
-        let mut s = [0u8; 8];
-        read_at_exact(&self.file, &mut w, self.w_off + id as u64 * 256)
+        let mut buf = [0u8; 264];
+        read_at_exact(&self.file, &mut buf[..256], self.w_off + id as u64 * 256)
             .context("engram row weight read")?;
-        read_at_exact(&self.file, &mut s, self.s_off + id as u64 * 8)
+        read_at_exact(&self.file, &mut buf[256..], self.s_off + id as u64 * 8)
             .context("engram row scale read")?;
-        let mut v = Vec::with_capacity(256);
-        for (chunk, &scale) in w.chunks_exact(32).zip(s.iter()) {
-            let sc = self.e8[scale as usize];
-            for &b in chunk {
-                v.push(self.e4[b as usize] * sc);
-            }
-        }
         let mut c = self.cache.lock().unwrap();
         if c.map.len() >= self.cap {
             if let Some(old) = c.order.pop_front() {
                 c.map.remove(&old);
             }
         }
-        c.map.insert(id, v.clone());
+        c.map.insert(id, Box::new(buf));
         c.order.push_back(id);
-        Ok(v)
+        Ok(buf)
     }
 }
 
-/// Gather rows for every observed position into the staging pin buffer.
-/// Runs on a helper thread from `take_prefetch`; the main thread only waits
-/// for it at layer 1 (`engram_prefetch_join`).
+/// Gather rows for every observed position into the pinned staging buffer.
+/// Positions are independent (disjoint pin slots), so the work is split
+/// across a scoped thread pool — disk reads overlap instead of serializing
+/// through one thread. Runs on a helper thread from `take_prefetch`; the
+/// main thread only waits for it at layer 1 (`engram_prefetch_join`).
 pub fn fill_rows(reader: &TableReader, pending: &[Option<[u32; N_ROWS_PER_POS]>], base: *mut f32) -> Result<()> {
-    for (idx, entry) in pending.iter().enumerate() {
-        let row = unsafe { base.add(idx * D_ENGRAM) };
-        let Some(hids) = entry else {
-            unsafe { std::ptr::write_bytes(row, 0, D_ENGRAM) };
-            continue;
-        };
-        for (h, &id) in hids.iter().enumerate() {
-            let v = reader.row(id)?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(v.as_ptr(), row.add(h * 256), 256);
+    let work = |base_addr: usize, start: usize, chunk: &[Option<[u32; N_ROWS_PER_POS]>]| -> Result<()> {
+        let base = base_addr as *mut f32;
+        for (k, entry) in chunk.iter().enumerate() {
+            let row = unsafe { base.add((start + k) * D_ENGRAM) };
+            let Some(hids) = entry else {
+                unsafe { std::ptr::write_bytes(row, 0, D_ENGRAM) };
+                continue;
+            };
+            for (h, &id) in hids.iter().enumerate() {
+                let buf = reader.row_bytes(id)?;
+                let dst = unsafe { row.add(h * 256) };
+                for (c, (chunk, &scale)) in buf[..256].chunks_exact(32).zip(buf[256..].iter()).enumerate() {
+                    let sc = reader.e8[scale as usize];
+                    for (j, &b) in chunk.iter().enumerate() {
+                        unsafe { *dst.add(c * 32 + j) = reader.e4[b as usize] * sc; }
+                    }
+                }
             }
         }
+        Ok(())
+    };
+    if pending.len() < 32 {
+        return work(base as usize, 0, pending);
     }
-    Ok(())
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let chunk_len = pending.len().div_ceil(threads);
+    let base_addr = base as usize;
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (start, chunk) in pending.chunks(chunk_len).enumerate() {
+            let start = start * chunk_len;
+            handles.push(s.spawn(move || work(base_addr, start, chunk)));
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        for h in handles {
+            if let Err(_e) = h.join() {
+                first_err.get_or_insert_with(|| anyhow::anyhow!("engram fill thread panicked"));
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    })
 }
 
 pub struct EngramGraft {

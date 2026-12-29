@@ -82,7 +82,7 @@ pub struct ScratchArena {
 /// JoinHandle for an in-flight engram prefetch helper; dropping it joins
 /// the thread, so a stale handle can never outlive the pinned buffer it
 /// fills. Mirrors b-line's `engram_prefetch_join()` at forward entry.
-struct PrefetchGuard(Option<std::thread::JoinHandle<anyhow::Result<()>>>);
+pub(crate) struct PrefetchGuard(Option<std::thread::JoinHandle<anyhow::Result<()>>>);
 impl Drop for PrefetchGuard {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {

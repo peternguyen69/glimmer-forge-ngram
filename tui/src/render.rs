@@ -171,9 +171,13 @@ fn speeds(st: &State, width: usize) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     match (st.live.ok, live_gen_tps(&st.live)) {
         (true, Some(t)) => {
-            let (decoding, _) = phase_counts(st);
-            out.push(format!("{DIM}now            {GREEN}{BOLD}{t:.1} tok/s{RESET}{DIM}  ({} decoding){RESET}",
-                if decoding > 0 { decoding } else { st.live.active as usize }))
+            let (decoding, prefilling) = phase_counts(st);
+            if decoding == 0 && prefilling > 0 {
+                out.push(format!("{DIM}now            {YELLOW}{BOLD}prefilling ×{prefilling}{RESET}"))
+            } else {
+                out.push(format!("{DIM}now            {GREEN}{BOLD}{t:.1} tok/s{RESET}{DIM}  ({} decoding){RESET}",
+                    if decoding > 0 { decoding } else { st.live.active as usize }))
+            }
         }
         (true, None) => out.push(format!("{DIM}now            idle{RESET}")),
         _ => out.push(format!("{DIM}now            – (metrics off){RESET}")),
