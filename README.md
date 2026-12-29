@@ -1,6 +1,6 @@
 # glimmer-forge — fork (TUI + Engram L1 graft)
 
-Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) (the engine, HTTP API, profiles, and build instructions all live upstream — this README only adds what's ours).
+Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) at **v0.3.5** (the engine, HTTP API, profiles, and build instructions all live upstream — this README only adds what's ours).
 
 ## What we added
 
@@ -22,7 +22,7 @@ Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-f
 
 Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimmer-tui.exe` (dashboard). Two ways:
 
-**Portable exe** — upstream prebuilt `glimmer-forge-vX.Y.Z-win-x64-sm86.zip` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest), plus the optional CUDA 13.1 runtime DLL pack if you don't have CUDA 13.1 installed. Then build just the TUI from our fork: `cargo build --release --manifest-path tui/Cargo.toml`.
+**Portable exe** — download `glimmer-forge-v0.3.5-win-x64-sm86.tui.zip` plus `SHA256SUMS.txt` from our [release](https://github.com/peternguyen69/glimmer-forge-ngram/releases/tag/fork-v0.3.5). It bundles `glimmer-forge.exe`, `glimmer-tui.exe`, the CUDA 13.1 runtime DLLs (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`), and this README — no CUDA Toolkit install needed on Windows, just an NVIDIA driver.
 
 **From source** — requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. Clone *this* fork and run `cargo build --release` once — `tui` is a workspace member, so it produces both executables. (The harmless "profiles for the non root package will be ignored" warning is just about profile settings in `tui/Cargo.toml`.)
 
