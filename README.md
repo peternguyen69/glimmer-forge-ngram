@@ -24,7 +24,7 @@ Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimm
 
 **Portable exe** — upstream prebuilt `glimmer-forge-vX.Y.Z-win-x64-sm86.zip` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest), plus the optional CUDA 13.1 runtime DLL pack if you don't have CUDA 13.1 installed. Then build just the TUI from our fork: `cargo build --release --manifest-path tui/Cargo.toml`.
 
-**From source** — requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. Clone *this* fork, `cargo build --release` (root), then `cargo build --release --manifest-path tui/Cargo.toml`.
+**From source** — requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. Clone *this* fork and run `cargo build --release` once — `tui` is a workspace member, so it produces both executables. (The harmless "profiles for the non root package will be ignored" warning is just about profile settings in `tui/Cargo.toml`.)
 
 ## Launch
 
