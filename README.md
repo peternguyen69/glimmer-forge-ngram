@@ -18,6 +18,32 @@ Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-f
 | `muse_engram_l1_graft_v3.safetensors` | file | [nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3) |
 | **Tables folder** | **folder** | `ds41-engram-l1` — DeepSeek-V4.1 Layer-1 shard folder containing `engram-L1.json`, donor `tokenizer.json`, and the Layer-1 shard (e.g. `engram-L1.safetensors`); layout per [b-line issue #94](https://github.com/nxtlvlyt/b-line/issues/94) |
 
+## Making the Engram tables
+
+The tables folder is built, not downloaded — following the graft repo's own
+[Step 0](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3)
+(its `make-engram-json.py` does the work). You need only **one** shard of
+DeepSeek-V4.1, not the full checkpoint:
+
+```bash
+# 1. Download ONLY the Layer-1 shard + donor tokenizer.json (~94.6 GiB)
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  model-00047-of-00048.safetensors tokenizer.json \
+  --revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
+  --local-dir <TABLES>
+
+# 2. Generate engram-L1.json into that folder (from the graft repo; needs `pip install tokenizers`)
+python3 make-engram-json.py --tables-dir <TABLES> \
+  --adapter <MODELS>\muse_engram_l1_graft_v3.safetensors \
+  --out <TABLES>\engram-L1.json
+```
+
+**File vs. folder quirk:** every flag in the launch command points at a **file**
+(`--model`, `--draft`, `--mmproj`, `--lora-scaled`, `--adapter`) — except
+`--engram-tables`, which points at a **folder**. That folder must hold the
+shard, `engram-L1.json`, and the donor `tokenizer.json`; the shard is read in
+place via offset reads, never copied into memory.
+
 ## Build / get the executables
 
 Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimmer-tui.exe` (dashboard). Two ways:
