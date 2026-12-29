@@ -225,7 +225,7 @@ impl TableReader {
     /// gathers don't serialize on I/O (a duplicate miss just reads twice).
     fn row_bytes(&self, id: u32) -> Result<[u8; 264]> {
         {
-            let mut c = self.cache.lock().unwrap();
+            let c = self.cache.lock().unwrap();
             if let Some(v) = c.map.get(&id).cloned() {
                 // FIFO eviction only: touching `order` here is an O(cap) scan
                 // per hit and serializes every parallel fill thread on the
