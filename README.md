@@ -71,7 +71,7 @@ Then clone *this* fork and run `cargo build --release` once - `tui` is a workspa
   --max-ctx 1048576 --max-slots 8 --max-batch 1024 `
   --adapter "<MODELS>\muse_engram_l1_graft_v3.safetensors" `
   --engram-tables "<TABLES>" --engram-graft-alpha 1.0 `
-  serve --host 127.0.0.1 --port 8080 --draft-slots 8
+  serve --host 127.0.0.1 --port 8080 --draft-slots 8 --kv-ram-mib 8192
 ```
 
 Replace `<MODELS>` and `<TABLES>` with your own folders. All flags except `--engram-tables` point at **files**; `--engram-tables` points at the **folder** holding the JSON + donor tokenizer + shard. Engram is Profile 1 (Q4TC) only.
