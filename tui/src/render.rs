@@ -67,7 +67,7 @@ fn bar(frac: f64, w: usize, color: Option<&str>) -> String {
 }
 
 fn spark(vals: &[f64], lo: f64, hi: Option<f64>, w: usize) -> String {
-    let v: Vec<f64> = vals.iter().take(w).cloned().collect();
+    let v: Vec<f64> = vals[vals.len().saturating_sub(w)..].to_vec(); // newest w samples
     if v.is_empty() { return String::new(); }
     let hi = hi.unwrap_or_else(|| v.iter().cloned().fold(0.0f64, f64::max));
     let rng = (hi - lo).max(1e-9);
@@ -154,23 +154,16 @@ fn hardware(st: &State, width: usize) -> Vec<String> {
     }
     if let Some((used, total)) = st.engram_disk {
         if !st.gpus.is_empty() { out.push(String::new()); }
-        // Utilization bar with the % used beside it, then live read/write
-        // rates (Task Manager style). Rates appear after the first two
-        // PDH collections; the % is always shown.
-        let pct = used / total.max(1e-9) * 100.0;
-        let io = match st.disk_io {
-            Some((r, w)) => format!(" · {r:.1} MiB/s R · {w:.1} MiB/s W"),
-            None => String::new(),
-        };
-        out.push(hw_line("n-gram disk", bar(pct / 100.0, bw_full, None),
-            format!("{pct:.0}% used{io}"), bw_full));
-        // Trend of the activity (read + write MiB/s): the capacity % barely
-        // moves, so a capacity sparkline looked flat/broken.
-        if let Some(hist) = &st.disk_io_hist {
-            let vals: Vec<f64> = hist.iter().cloned().collect();
-            let spark = pad_to(&spark(&vals, 0.0, None, bw_full), bw_full);
-            out.push(hw_line("", spark, format!("{DIM}usage trend{RESET}"), bw_full));
-        }
+        // One line: label, active-time trend, current %, read/write MB/s.
+        // "n/a" means the counters returned nothing, as opposed to a real 0%.
+        let busy = st.disk_busy.map_or("n/a".to_string(), |b| format!("{b:.0}%"));
+        let hist: Vec<f64> = st.disk_io_hist.as_ref().map(|h| h.iter().cloned().collect()).unwrap_or_default();
+        let io = st.disk_io.map_or(String::new(), |(r, w)| format!(" · R {r:.1} · W {w:.1} MB/s"));
+        // Narrow the bar so the numbers aren't cut off on smaller terminals.
+        let bw = width.saturating_sub(55).clamp(6, bw_full);
+        out.push(hw_line("n-gram disk util", pad_to(&spark(&hist, 0.0, Some(100.0), bw), bw),
+            format!("{busy}{io}"), bw));
+        let _ = (used, total); // capacity is no longer displayed here
     }
     if let Some((used, total)) = st.ram {
         if !st.gpus.is_empty() { out.push(String::new()); }
