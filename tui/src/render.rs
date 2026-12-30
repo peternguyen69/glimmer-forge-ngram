@@ -139,6 +139,16 @@ fn hardware(st: &State, width: usize) -> Vec<String> {
             out.extend(gpu_box(st, g, bw_full));
         }
     }
+    if let Some((used, total)) = st.engram_disk {
+        if !st.gpus.is_empty() { out.push(String::new()); }
+        out.push(hw_line("disk", bar(used / total.max(1e-9), bw_full, None),
+            format!("{:.1} GiB / {:.1} GiB", used, total), bw_full));
+        if !st.disk_hist.is_empty() {
+            let hist: Vec<f64> = st.disk_hist.iter().cloned().collect();
+            out.push(hw_line("", pad_to(&spark(&hist, 0.0, Some(100.0), bw_full), bw_full),
+                format!("{DIM}usage trend{RESET}"), bw_full));
+        }
+    }
     if let Some((used, total)) = st.ram {
         if !st.gpus.is_empty() { out.push(String::new()); }
         out.push(hw_line("RAM", bar(used / total.max(1e-9), bw_full, None),

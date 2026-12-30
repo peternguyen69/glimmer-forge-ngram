@@ -175,8 +175,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 ## Modularity
 
 Single concern per file; soft target ~500 lines, warn > 700, hard fail > 1,000.
-No WAIVEs: every `.rs` file is within the hard limit. Enforced by
-`python -I scripts/check_hygiene.py`.
+Enforced by `python -I scripts/check_hygiene.py`.
+
+WAIVE: src/server/tests.rs — server fixture + endpoint tests grew with the v0.3.8 hardening of the server; splitting would scatter shared fixtures.
+WAIVE: tui/src/main.rs — TUI argument parsing, log parsing, and polling live together; splitting would fragment the parse/poll state machine.
 
 ## Verification (Tier 0–3, stop on fail)
 

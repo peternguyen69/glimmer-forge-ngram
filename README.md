@@ -1,11 +1,11 @@
-# Muse Glimmer 1.5 Q4_K on a single RTX 3090 — 1M context, TUI dashboard, DeepSeek Engram graft
+# Muse Glimmer 1.5 Q4_K on a single RTX 3090 - 1M context, TUI dashboard, DeepSeek Engram graft
 
-Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) at **v0.3.5** (the engine, HTTP API, profiles, and build instructions all live upstream — this README only adds what's ours).
+Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) at **v0.3.5** (the engine, HTTP API, profiles, and build instructions all live upstream - this README only adds what's ours).
 
 ## What we added
 
-- **`glimmer-tui`** — passive dashboard (spawn + `/metrics` polling + `nvidia-smi`).
-- **Engram L1 graft** — nxtlvltech V3 adapter hooked in before block 1's attention. Ported from the b-line implementation: [`nxtlvlyt/b-line`](https://github.com/nxtlvlyt/b-line), adapter files from [`nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3).
+- **`glimmer-tui`** - passive dashboard (spawn + `/metrics` polling + `nvidia-smi`).
+- **Engram L1 graft** - nxtlvltech V3 adapter hooked in before block 1's attention. Ported from the b-line implementation: [`nxtlvlyt/b-line`](https://github.com/nxtlvlyt/b-line), adapter files from [`nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3`](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3).
 
 ## Get the files
 
@@ -16,11 +16,11 @@ Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-f
 | `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | file | Same repo (vision projector) |
 | `Muse-Glimmer-1.5-30B-uncensored-lora-F16.gguf` | file | [spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF](https://huggingface.co/spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF) (Spellbreak F16 LoRA) |
 | `muse_engram_l1_graft_v3.safetensors` | file | [nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3) |
-| **Tables folder** | **folder** | `ds41-engram-l1` — DeepSeek-V4.1 Layer-1 shard folder containing `engram-L1.json`, donor `tokenizer.json`, and the Layer-1 shard (e.g. `engram-L1.safetensors`); layout per [b-line issue #94](https://github.com/nxtlvlyt/b-line/issues/94) |
+| **Tables folder** | **folder** | `ds41-engram-l1` - DeepSeek-V4.1 Layer-1 shard folder containing `engram-L1.json`, donor `tokenizer.json`, and the Layer-1 shard (e.g. `engram-L1.safetensors`); layout per [b-line issue #94](https://github.com/nxtlvlyt/b-line/issues/94) |
 
 ## Making the Engram tables
 
-The tables folder is built, not downloaded — following the graft repo's own
+The tables folder is built, not downloaded - following the graft repo's own
 [Step 0](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3)
 (its `make-engram-json.py` does the work). You need only **one** shard of
 DeepSeek-V4.1, not the full checkpoint:
@@ -39,7 +39,7 @@ python3 make-engram-json.py --tables-dir <TABLES> \
 ```
 
 **File vs. folder quirk:** every flag in the launch command points at a **file**
-(`--model`, `--draft`, `--mmproj`, `--lora-scaled`, `--adapter`) — except
+(`--model`, `--draft`, `--mmproj`, `--lora-scaled`, `--adapter`) - except
 `--engram-tables`, which points at a **folder**. That folder must hold the
 shard, `engram-L1.json`, and the donor `tokenizer.json`; the shard is read in
 place via offset reads, never copied into memory.
@@ -48,9 +48,9 @@ place via offset reads, never copied into memory.
 
 Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimmer-tui.exe` (dashboard). Two ways:
 
-**Portable exe** — download `glimmer-forge-v0.3.5-win-x64-sm86.tui.zip` plus `SHA256SUMS.txt` from our [release](https://github.com/peternguyen69/glimmer-forge-ngram/releases/tag/fork-v0.3.5). It bundles `glimmer-forge.exe`, `glimmer-tui.exe`, the CUDA 13.1 runtime DLLs (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`), and this README — no CUDA Toolkit install needed on Windows, just an NVIDIA driver.
+**Portable exe** - download `glimmer-forge-v0.3.5-win-x64-sm86.tui.zip` plus `SHA256SUMS.txt` from our [release](https://github.com/peternguyen69/glimmer-forge-ngram/releases/tag/fork-v0.3.5). It bundles `glimmer-forge.exe`, `glimmer-tui.exe`, the CUDA 13.1 runtime DLLs (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`), and this README - no CUDA Toolkit install needed on Windows, just an NVIDIA driver.
 
-**From source** — requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. On Windows, first enter a DevShell so `nvcc` and the MSVC toolchain are on `PATH` (PowerShell):
+**From source** - requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. On Windows, first enter a DevShell so `nvcc` and the MSVC toolchain are on `PATH` (PowerShell):
 
 ```powershell
 $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -58,7 +58,7 @@ Import-Module "$vsPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
 ```
 
-Then clone *this* fork and run `cargo build --release` once — `tui` is a workspace member, so it produces both executables. (The harmless "profiles for the non root package will be ignored" warning is just about profile settings in `tui/Cargo.toml`.)
+Then clone *this* fork and run `cargo build --release` once - `tui` is a workspace member, so it produces both executables. (The harmless "profiles for the non root package will be ignored" warning is just about profile settings in the `tui` crate manifest.)
 
 ## Launch
 
@@ -82,12 +82,12 @@ Licensed under the MIT License; see [LICENSE](LICENSE). `src/planner.rs` adapts 
 
 ## Thank you
 
-This fork stands on a lot of other people's work — thank you to:
+This fork stands on a lot of other people's work - thank you to:
 
-- **[ApatheticMioz / glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge)** — the engine itself, profiles, and CUDA kernels we forked and merged forward.
-- **[meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)** — the Meta official Q4_K model, DFlash-2 drafter, and mmproj.
-- **[Spellbreak](https://huggingface.co/spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF)** — the F16 uncensored LoRA.
-- **[nxtlvltech](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3)** — the Engram L1 graft V3 adapter this port is built around.
-- **[nxtlvlyt / b-line](https://github.com/nxtlvlyt/b-line)** — the reference implementation the graft was ported from.
-- **DeepSeek** — for V4.1, whose Layer-1 engram tables make the graft possible.
+- **[ApatheticMioz / glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge)** - the engine itself, profiles, and CUDA kernels we forked and merged forward.
+- **[meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)** - the Meta official Q4_K model, DFlash-2 drafter, and mmproj.
+- **[Spellbreak](https://huggingface.co/spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF)** - the F16 uncensored LoRA.
+- **[nxtlvltech](https://huggingface.co/nxtlvltech/Muse-Glimmer-1.5-Engram-L1-Graft-V3)** - the Engram L1 graft V3 adapter this port is built around.
+- **[nxtlvlyt / b-line](https://github.com/nxtlvlyt/b-line)** - the reference implementation the graft was ported from.
+- **DeepSeek** - for V4.1, whose Layer-1 engram tables make the graft possible.
 - And everyone upstream whose work is credited in [NOTICE](NOTICE): OrtariaCore, fjlmcm, lxe, ashhalliants, ggml-org, turboderp, and oscarsantanaarias.

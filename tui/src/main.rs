@@ -213,6 +213,8 @@ struct State {
     gpu_err: String,
     gpu_hist: HashMap<String, (VecDeque<f64>, VecDeque<f64>)>,
     ram: Option<(f64, f64)>,
+    engram_disk: Option<(f64, f64)>, // (used GiB, total GiB) for the --engram-tables volume
+    disk_hist: VecDeque<f64>,         // used-% history, one sample per poll
     slot_last: HashMap<usize, Completion>,
     slot_live: HashMap<usize, SlotLive>,
     vision_state: String,
@@ -732,6 +734,12 @@ fn gpu_loop(st: &Arc<Mutex<State>>, cfg: &Config) {
         if let Some((used, total)) = ram_now() {
             st.lock().unwrap().ram = Some((used, total));
         }
+        if let Some((used, total)) = disk_now(cfg) {
+            let mut st = st.lock().unwrap();
+            st.engram_disk = Some((used, total));
+            st.disk_hist.push_back(used / total.max(1e-9) * 100.0);
+            while st.disk_hist.len() > 60 { st.disk_hist.pop_front(); }
+        }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -767,6 +775,80 @@ fn ram_now() -> Option<(f64, f64)> {
         }
     }
     Some(((total? - avail?) / 2f64.powi(30), total? / 2f64.powi(30)))
+}
+
+/// Volume holding the `--engram-tables` path: `D:` for `D:\ai\models`, `/` on
+/// Unix. None when the flag is absent (no engram, nothing to monitor).
+fn engram_disk_root(cfg: &Config) -> Option<String> {
+    let mut it = cfg.top_args.iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--engram-tables=") {
+            return Some(v.to_string());
+        }
+        if a == "--engram-tables" {
+            return it.next().cloned();
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
+    let root = engram_disk_root(cfg)?;
+    let drive: String = root.chars().take(1).collect::<String>().to_ascii_uppercase();
+    if drive.len() != 1 || !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    let path = format!("{drive}:\\");
+    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> bool;
+    }
+    let (mut free_avail, mut total) = (0u64, 0u64);
+    if !unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, std::ptr::null_mut())
+    } {
+        return None;
+    }
+    let total_gib = total as f64 / 2f64.powi(30);
+    Some(((total.saturating_sub(free_avail)) as f64 / 2f64.powi(30), total_gib))
+}
+
+#[cfg(not(windows))]
+fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
+    let root = engram_disk_root(cfg)?;
+    #[repr(C)]
+    struct StatVfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_flag: u64,
+        f_namemax: u64,
+    }
+    extern "C" {
+        fn statvfs(path: *const std::os::raw::c_char, buf: *mut StatVfs) -> i32;
+    }
+    let cpath = std::ffi::CString::new(root).ok()?;
+    let mut st = StatVfs {
+        f_bsize: 0, f_frsize: 0, f_blocks: 0, f_bfree: 0, f_bavail: 0,
+        f_files: 0, f_ffree: 0, f_favail: 0, f_flag: 0, f_namemax: 0,
+    };
+    if unsafe { statvfs(cpath.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let total = (st.f_blocks as f64) * (st.f_bsize as f64) / 2f64.powi(30);
+    let free = (st.f_bavail as f64) * (st.f_bsize as f64) / 2f64.powi(30);
+    Some((total - free, total))
 }
 
 // ---------------------------------------------------------------- terminal
