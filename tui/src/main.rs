@@ -117,7 +117,8 @@ fn parse_args_from(args: Vec<String>) -> Config {
                 if a.starts_with("--lora=") || a.starts_with("--lora-scaled=") || a.starts_with("--lora-scale=")
                     || a.starts_with("--adapter=") || a.starts_with("--engram-tables=") || a.starts_with("--engram-graft-alpha=") {
                     c.top_args.push(a);
-                } else if a.starts_with("--") && !a.contains('=') && matches!(a.as_str(), "--host" | "--draft-slots") {
+                } else if a.starts_with("--") && !a.contains('=') && matches!(a.as_str(),
+                    "--host" | "--draft-slots" | "--kv-ram-mib" | "--kv-cache-dir" | "--kv-cache-disk-gib") {
                     c.extra_args.push(a);
                     if let Some(v) = args.get(i + 1) {
                         c.extra_args.push(v.clone());
@@ -214,7 +215,8 @@ struct State {
     gpu_hist: HashMap<String, (VecDeque<f64>, VecDeque<f64>)>,
     ram: Option<(f64, f64)>,
     engram_disk: Option<(f64, f64)>, // (used GiB, total GiB) for the --engram-tables volume
-    disk_hist: VecDeque<f64>,         // used-% history, one sample per poll
+    disk_io: Option<(f64, f64)>,     // (read MiB/s, write MiB/s) for that volume, last poll delta
+    disk_io_hist: Option<VecDeque<f64>>, // (read + write) MiB/s history, last 60 polls
     slot_last: HashMap<usize, Completion>,
     slot_live: HashMap<usize, SlotLive>,
     vision_state: String,
@@ -406,11 +408,15 @@ mod tests {
             "serve".into(),
             "--host".into(), "127.0.0.1".into(),
             "--draft-slots".into(), "8".into(),
+            "--kv-ram-mib".into(), "8192".into(),
+            "--kv-cache-dir".into(), r"D:\ai\kv".into(),
         ]);
         assert_eq!(cfg.model.as_deref(), Some("m.gguf"));
         assert_eq!(cfg.max_ctx.as_deref(), Some("1234"));
         assert_eq!(cfg.port, 8080);
-        assert_eq!(cfg.extra_args, vec!["--host", "127.0.0.1", "--draft-slots", "8"]);
+        assert_eq!(cfg.extra_args, vec![
+            "--host", "127.0.0.1", "--draft-slots", "8",
+            "--kv-ram-mib", "8192", "--kv-cache-dir", r"D:\ai\kv"]);
     }
 
     #[test]
@@ -734,11 +740,15 @@ fn gpu_loop(st: &Arc<Mutex<State>>, cfg: &Config) {
         if let Some((used, total)) = ram_now() {
             st.lock().unwrap().ram = Some((used, total));
         }
-        if let Some((used, total)) = disk_now(cfg) {
+        if let Some(sample) = disk_now(cfg) {
             let mut st = st.lock().unwrap();
-            st.engram_disk = Some((used, total));
-            st.disk_hist.push_back(used / total.max(1e-9) * 100.0);
-            while st.disk_hist.len() > 60 { st.disk_hist.pop_front(); }
+            st.engram_disk = Some((sample.used_gib, sample.total_gib));
+            if let (Some(r), Some(w)) = (sample.read_mibs, sample.write_mibs) {
+                st.disk_io = Some((r, w));
+                let hist = st.disk_io_hist.get_or_insert_with(VecDeque::new);
+                hist.push_back(r + w);
+                while hist.len() > 60 { hist.pop_front(); }
+            }
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -792,11 +802,20 @@ fn engram_disk_root(cfg: &Config) -> Option<String> {
     None
 }
 
+/// One disk poll: capacity (GiB) plus live read/write rates (MiB/s) for
+/// the --engram-tables volume.
+struct DiskSample {
+    used_gib: f64,
+    total_gib: f64,
+    read_mibs: Option<f64>,
+    write_mibs: Option<f64>,
+}
+
 #[cfg(windows)]
-fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
+fn disk_now(cfg: &Config) -> Option<DiskSample> {
     let root = engram_disk_root(cfg)?;
     let drive: String = root.chars().take(1).collect::<String>().to_ascii_uppercase();
-    if drive.len() != 1 || !drive.is_ascii_alphabetic() {
+    if !drive.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return None;
     }
     let path = format!("{drive}:\\");
@@ -815,12 +834,150 @@ fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
     } {
         return None;
     }
-    let total_gib = total as f64 / 2f64.powi(30);
-    Some(((total.saturating_sub(free_avail)) as f64 / 2f64.powi(30), total_gib))
+    let (read_mibs, write_mibs) = disk_io_rates(&wide);
+    Some(DiskSample {
+        used_gib: (total.saturating_sub(free_avail)) as f64 / 2f64.powi(30),
+        total_gib: total as f64 / 2f64.powi(30),
+        read_mibs,
+        write_mibs,
+    })
+}
+
+/// Read/write rates (MiB/s) for the disk behind `D:\`, from the PDH
+/// "PhysicalDisk" counters (the same numbers Task Manager shows).
+/// The instance is resolved by drive letter via PdhEnumObjectItems;
+/// the query is cached across polls and two collections are needed
+/// before a rate exists.
+#[cfg(windows)]
+static DISK_PDH: std::sync::OnceLock<DiskPdh> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+struct DiskPdh {
+    query: *mut std::ffi::c_void,
+    read: *mut std::ffi::c_void,
+    write: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for DiskPdh {}
+#[cfg(windows)]
+unsafe impl Sync for DiskPdh {}
+
+#[cfg(windows)]
+fn disk_io_rates(drive_path_wide: &[u16]) -> (Option<f64>, Option<f64>) {
+    type Hmod = *mut std::ffi::c_void;
+    type PdhStatus = u32;
+    type PdhQuery = *mut std::ffi::c_void;
+    type PdhCounter = *mut std::ffi::c_void;
+    // PDH_FMT_COUNTERVALUE_DOUBLE: CStatus first, then DoubleValue.
+    #[repr(C)]
+    struct PdhDouble { c_status: u32, double_value: f64 }
+    #[repr(C)]
+    struct PdhObjectItems {
+        p_instance_names: *mut u16,
+        p_counter_names: *mut u16,
+        sz_instance_list: u32,
+        sz_counter_list: u32,
+        c_instance_names: u32,
+        c_counter_names: u32,
+        dw_flags: u32,
+    }
+    const PDH_CSTATUS_NO_COUNTERDATA: u32 = 0x8000_07d4;
+    const PDH_CSTATUS_BAD_COUNTERNAME: u32 = 0x8000_07d7;
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> Hmod;
+        fn GetProcAddress(h: Hmod, name: *const u8) -> *const std::ffi::c_void;
+    }
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+    fn sym<T: Copy>(h: Hmod, name: &str) -> Option<T> {
+        let cname = std::ffi::CString::new(name).ok()?;
+        let p = unsafe { GetProcAddress(h, cname.as_ptr() as *const u8) };
+        if p.is_null() { None } else { Some(unsafe { *(&p as *const *const std::ffi::c_void as *const T) }) }
+    }
+    let hmod = unsafe { LoadLibraryW(wide("pdh.dll").as_ptr()) };
+    if hmod.is_null() { return (None, None); }
+    let (Some(open_query), Some(enum_items), Some(add_counter), Some(collect),
+         Some(get_double), Some(pdh_free)) = (
+        sym::<unsafe extern "system" fn(*const u16, *mut PdhQuery, *mut PdhStatus) -> PdhStatus>(hmod, "PdhOpenQuery"),
+        sym::<unsafe extern "system" fn(PdhQuery, *const u16, *const u16, *mut *mut std::ffi::c_void, u32) -> PdhStatus>(hmod, "PdhEnumObjectItems"),
+        sym::<unsafe extern "system" fn(PdhQuery, *const u16, *mut PdhCounter, *mut PdhStatus) -> PdhStatus>(hmod, "PdhAddCounter"),
+        sym::<unsafe extern "system" fn(PdhQuery, *mut std::ffi::c_void, *mut PdhStatus) -> PdhStatus>(hmod, "PdhCollectQueryData"),
+        sym::<unsafe extern "system" fn(PdhCounter, *mut PdhStatus, *mut PdhDouble) -> PdhStatus>(hmod, "PdhGetDoubleCounterValue"),
+        sym::<unsafe extern "system" fn(*mut std::ffi::c_void, *mut PdhStatus) -> PdhStatus>(hmod, "PdhFree"),
+    ) else { return (None, None); };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let drive: String = drive_path_wide.iter().take_while(|&&c| c != 0)
+        .take(1).map(|&c| c as u8 as char).collect::<String>().to_ascii_uppercase();
+    let pdh = DISK_PDH.get_or_init(|| {
+        let mut query: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut err: u32 = 0;
+        if unsafe { open_query(std::ptr::null(), &mut query, &mut err) } != 0 || query.is_null() {
+            return DiskPdh { query: std::ptr::null_mut(), read: std::ptr::null_mut(), write: std::ptr::null_mut() };
+        }
+        let mut items: *mut std::ffi::c_void = std::ptr::null_mut();
+        let obj = wide("PhysicalDisk");
+        if unsafe { enum_items(query, std::ptr::null(), obj.as_ptr(), &mut items, 0) } != 0
+            || items.is_null() {
+            return DiskPdh { query, read: std::ptr::null_mut(), write: std::ptr::null_mut() };
+        }
+        let items_ptr = items;
+        let items = unsafe { &*(items_ptr as *const PdhObjectItems) };
+        let mut instance: Option<String> = None;
+        unsafe {
+            let names = items.p_instance_names;
+            let mut offset: usize = 0;
+            for _ in 0..items.c_instance_names {
+                let mut end = offset;
+                while !(*names.add(end) == 0) { end += 1; }
+                let units: Vec<u16> = (offset..end).map(|i| *names.add(i)).collect();
+                let name = String::from_utf16_lossy(&units);
+                if name.contains(&format!("{drive}:")) { instance = Some(name); break; }
+                offset = end + 1;
+            }
+            let mut free_err: u32 = 0;
+            pdh_free(items_ptr, &mut free_err);
+        }
+        let Some(instance) = instance else {
+            return DiskPdh { query, read: std::ptr::null_mut(), write: std::ptr::null_mut() };
+        };
+        let mut read: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut write: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut e: u32 = 0;
+        let rpath = wide(&format!(r"\PhysicalDisk({instance})\Disk Read Bytes/sec"));
+        let wpath = wide(&format!(r"\PhysicalDisk({instance})\Disk Write Bytes/sec"));
+        unsafe {
+            let r_status = add_counter(query, rpath.as_ptr(), &mut read, &mut e);
+            let w_status = add_counter(query, wpath.as_ptr(), &mut write, &mut e);
+            if r_status != 0 || w_status != 0 || read.is_null() || write.is_null() {
+                return DiskPdh { query, read: std::ptr::null_mut(), write: std::ptr::null_mut() };
+            }
+        }
+        DiskPdh { query, read, write }
+    });
+    if pdh.query.is_null() || pdh.read.is_null() || pdh.write.is_null() {
+        return (None, None);
+    }
+    let mut err: u32 = 0;
+    unsafe {
+        if collect(pdh.query, std::ptr::null_mut(), &mut err) != 0 {
+            return (None, None);
+        }
+    }
+    let get = |h: *mut std::ffi::c_void| -> Option<f64> {
+        let mut v = PdhDouble { c_status: 0, double_value: 0.0 };
+        let mut e: u32 = 0;
+        if unsafe { get_double(h, &mut e, &mut v) } != 0 { return None; }
+        // First collect has no data yet; that's expected, not an error.
+        if v.c_status == PDH_CSTATUS_NO_COUNTERDATA { return None; }
+        if v.c_status == PDH_CSTATUS_BAD_COUNTERNAME { return None; }
+        if v.double_value.is_finite() { Some(v.double_value) } else { None }
+    };
+    let (r, w) = (get(pdh.read), get(pdh.write));
+    (r.map(|b| b / 2f64.powi(20)), w.map(|b| b / 2f64.powi(20)))
 }
 
 #[cfg(not(windows))]
-fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
+fn disk_now(cfg: &Config) -> Option<DiskSample> {
     let root = engram_disk_root(cfg)?;
     #[repr(C)]
     struct StatVfs {
@@ -838,7 +995,7 @@ fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
     extern "C" {
         fn statvfs(path: *const std::os::raw::c_char, buf: *mut StatVfs) -> i32;
     }
-    let cpath = std::ffi::CString::new(root).ok()?;
+    let cpath = std::ffi::CString::new(root.clone()).ok()?;
     let mut st = StatVfs {
         f_bsize: 0, f_frsize: 0, f_blocks: 0, f_bfree: 0, f_bavail: 0,
         f_files: 0, f_ffree: 0, f_favail: 0, f_flag: 0, f_namemax: 0,
@@ -848,7 +1005,58 @@ fn disk_now(cfg: &Config) -> Option<(f64, f64)> {
     }
     let total = (st.f_blocks as f64) * (st.f_bsize as f64) / 2f64.powi(30);
     let free = (st.f_bavail as f64) * (st.f_bsize as f64) / 2f64.powi(30);
-    Some((total - free, total))
+    let (read_mibs, write_mibs) = diskstats_io(&root);
+    Some(DiskSample {
+        used_gib: total - free,
+        total_gib: total,
+        read_mibs,
+        write_mibs,
+    })
+}
+
+/// Cumulative bytes read/written for the device backing `path`, from
+/// /proc/diskstats (sector counts × 512). Matches by major:minor from stat.
+/// State is kept in a thread-local so each poll can diff against the last.
+#[cfg(not(windows))]
+thread_local! {
+    static DISKSTATS_PREV: std::cell::RefCell<Option<(u64, u64, std::time::Instant)>> =
+        std::cell::RefCell::new(None);
+}
+#[cfg(not(windows))]
+fn diskstats_io(path: &str) -> (Option<f64>, Option<f64>) {
+    use std::os::unix::fs::MetadataExt;
+    let dev = match std::fs::metadata(path) { Ok(m) => m.dev(), Err(_) => return (None, None) };
+    let (major, minor) = ((dev >> 8) & 0xfff, dev & 0xff);
+    let text = match std::fs::read_to_string("/proc/diskstats") { Ok(t) => t, Err(_) => return (None, None) };
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 14 { continue; }
+        let (Some(m), Some(n)) = (f[0].parse::<u64>().ok(), f[1].parse::<u64>().ok()) else { continue };
+        if m == major && n == minor {
+            let to_bytes = |s: &str| s.parse::<u64>().ok().map(|sec| sec * 512);
+            let (Some(r), Some(w)) = (to_bytes(f[3]), to_bytes(f[7])) else { return (None, None) };
+            return DISKSTATS_PREV.with(|prev| {
+                let mut prev = prev.borrow_mut();
+                let now = std::time::Instant::now();
+                let out: Option<(f64, f64)> = match *prev {
+                    Some((pr, pw, at)) if r >= pr && w >= pw => {
+                        let dt = now.duration_since(at).as_secs_f64();
+                        if dt > 0.0 {
+                            Some(((r - pr) as f64 / dt / 2f64.powi(20),
+                                  (w - pw) as f64 / dt / 2f64.powi(20)))
+                        } else { None }
+                    }
+                    _ => None,
+                };
+                *prev = Some((r, w, now));
+                match out {
+                    Some((r_mibs, w_mibs)) => (Some(r_mibs), Some(w_mibs)),
+                    None => (None, None),
+                }
+            });
+        }
+    }
+    (None, None)
 }
 
 // ---------------------------------------------------------------- terminal
@@ -1081,7 +1289,7 @@ fn main() {
     let saved = enter_raw();
     start_key_reader(Arc::clone(&wake));
     let mut out = std::io::stdout();
-    let _ = out.write_all(b"\x1b[?1049h\x1b[?25l"); // alt screen, hide cursor
+    let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l"); // alt screen, hide cursor, disable autowrap
     let _ = out.flush();
     // Even a panic in term_size/write_frame/poll_quit must land on the
     // cleanup below — child killed, alt screen left, modes restored.
@@ -1089,7 +1297,7 @@ fn main() {
         frame_loop(&st, &cfg, &wake);
     }));
     if let Some(mut c) = child { let _ = c.kill(); }
-    let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
+    let _ = out.write_all(b"\x1b[?25h\x1b[?7h\x1b[?1049l"); // show cursor, re-enable autowrap, leave alt screen
     let _ = out.flush();
     exit_raw(saved);
 }
@@ -1104,7 +1312,7 @@ fn frame_loop(st: &Arc<Mutex<State>>, cfg: &Config, wake: &Arc<Mutex<Vec<u8>>>) 
         let lines = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             render::render(st, cfg, w, h)
         })) {
-            Ok(lines) => lines,
+            Ok(lines) => lines.into_iter().map(|ln| render::trunc_line(&ln, w)).collect::<Vec<_>>(),
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(250));
                 if poll_quit(wake) { break; }

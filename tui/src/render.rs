@@ -16,7 +16,7 @@ fn visible_len(s: &str) -> usize {
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\x1b' && it.peek() == Some(&'[') {
-            it.next();
+            it.next(); // consume the '['
             for c2 in it.by_ref() { if c2.is_ascii_alphabetic() { break; } }
         } else { n += 1; }
     }
@@ -31,11 +31,17 @@ fn trunc(s: &str, w: usize) -> String {
     while let Some(c) = it.next() {
         if c == '\x1b' && it.peek() == Some(&'[') {
             out.push(c);
-            it.next();
+            if let Some(bracket) = it.next() { out.push(bracket); }
             for c2 in it.by_ref() { out.push(c2); if c2.is_ascii_alphabetic() { break; } }
         } else if n < w {
             out.push(c);
             n += 1;
+        } else if c == '\x1b' && it.peek() == Some(&'[') {
+            // Past the cap: keep trailing escapes (e.g. RESET) so the
+            // cursor isn't left coloured.
+            out.push(c);
+            if let Some(bracket) = it.next() { out.push(bracket); }
+            for c2 in it.by_ref() { out.push(c2); if c2.is_ascii_alphabetic() { break; } }
         }
     }
     out
@@ -44,6 +50,13 @@ fn trunc(s: &str, w: usize) -> String {
 fn pad_to(s: &str, w: usize) -> String {
     let n = visible_len(s);
     if n >= w { trunc(s, w) } else { format!("{s}{}", " ".repeat(w - n)) }
+}
+
+/// Public wrapper around `trunc` for the frame loop's last-resort width
+/// guard: every emitted row must fit in `w` columns, whatever a panel
+/// produced.
+pub fn trunc_line(s: &str, w: usize) -> String {
+    trunc(s, w)
 }
 
 fn bar(frac: f64, w: usize, color: Option<&str>) -> String {
@@ -141,12 +154,22 @@ fn hardware(st: &State, width: usize) -> Vec<String> {
     }
     if let Some((used, total)) = st.engram_disk {
         if !st.gpus.is_empty() { out.push(String::new()); }
-        out.push(hw_line("disk", bar(used / total.max(1e-9), bw_full, None),
-            format!("{:.1} GiB / {:.1} GiB", used, total), bw_full));
-        if !st.disk_hist.is_empty() {
-            let hist: Vec<f64> = st.disk_hist.iter().cloned().collect();
-            out.push(hw_line("", pad_to(&spark(&hist, 0.0, Some(100.0), bw_full), bw_full),
-                format!("{DIM}usage trend{RESET}"), bw_full));
+        // Utilization bar with the % used beside it, then live read/write
+        // rates (Task Manager style). Rates appear after the first two
+        // PDH collections; the % is always shown.
+        let pct = used / total.max(1e-9) * 100.0;
+        let io = match st.disk_io {
+            Some((r, w)) => format!(" · {r:.1} MiB/s R · {w:.1} MiB/s W"),
+            None => String::new(),
+        };
+        out.push(hw_line("n-gram disk", bar(pct / 100.0, bw_full, None),
+            format!("{pct:.0}% used{io}"), bw_full));
+        // Trend of the activity (read + write MiB/s): the capacity % barely
+        // moves, so a capacity sparkline looked flat/broken.
+        if let Some(hist) = &st.disk_io_hist {
+            let vals: Vec<f64> = hist.iter().cloned().collect();
+            let spark = pad_to(&spark(&vals, 0.0, None, bw_full), bw_full);
+            out.push(hw_line("", spark, format!("{DIM}usage trend{RESET}"), bw_full));
         }
     }
     if let Some((used, total)) = st.ram {
@@ -294,7 +317,7 @@ fn phase_counts(st: &State) -> (usize, usize) {
     (decoding, st.slot_live.len() - decoding)
 }
 
-fn status_line(st: &State, cfg: &Config) -> Vec<String> {
+fn status_line(st: &State, cfg: &Config, width: usize) -> Vec<String> {
     let l = &st.live;
     let mut out = vec![if !l.ok {
         format!("{DIM} ● waiting for server on {}…{RESET}", cfg.url)
@@ -345,6 +368,10 @@ fn status_line(st: &State, cfg: &Config) -> Vec<String> {
     if !st.vision_state.is_empty() {
         out.push(format!("{DIM}vision: {}{RESET}", st.vision_state));
     }
+    // Truncate both lines to the terminal width: an over-long model name
+    // used to wrap into the row_count; if it did, the vision line below
+    // would slide down and get overwritten on the next repaint.
+    out.iter_mut().for_each(|l| *l = trunc(l, width));
     out
 }
 
@@ -363,7 +390,7 @@ fn footer(st: &State) -> String {
 pub fn render(st: &Arc<Mutex<State>>, cfg: &Config, width: usize, height: usize) -> Vec<String> {
     let width = width.max(40);
     let st = st.lock().unwrap();
-    let mut out = status_line(&st, &cfg);
+    let mut out = status_line(&st, &cfg, width);
     out.push(String::new());
     let top_len = out.len();
     let hw = hardware(&st, width);
@@ -395,4 +422,23 @@ pub fn render(st: &Arc<Mutex<State>>, cfg: &Config, width: usize, height: usize)
         out.push(String::new());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trunc_line_caps_visible_width_and_keeps_escapes() {
+        let s = "\x1b[1m● decoding\x1b[0m   2m0.0 tok/s · very long model name";
+        let t = trunc_line(s, 12);
+        assert_eq!(visible_len(&t), 12, "got {t:?}");
+        assert!(t.contains("\x1b[1m"), "bold prefix preserved: {t:?}");
+        assert!(t.contains("\x1b[0m"), "reset preserved: {t:?}");
+    }
+
+    #[test]
+    fn trunc_line_leaves_short_lines_alone() {
+        assert_eq!(trunc_line("vision: ok", 40), "vision: ok");
+    }
 }
