@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 Q4_K on a single RTX 3090 - 1M context, TUI dashboard, DeepSeek Engram graft
 
-Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) at **v0.3.5** (the engine, HTTP API, profiles, and build instructions all live upstream - this README only adds what's ours).
+Fork of [ApatheticMioz/glimmer-forge](https://github.com/ApatheticMioz/glimmer-forge) - merged forward from upstream; this README only adds what's ours.
 
 ## What we added
 
@@ -48,7 +48,7 @@ place via offset reads, never copied into memory.
 
 Both binaries land in `target\release\`: `glimmer-forge.exe` (server) and `glimmer-tui.exe` (dashboard). Two ways:
 
-**Portable exe** - download `glimmer-forge-v0.3.5-win-x64-sm86.tui.zip` plus `SHA256SUMS.txt` from our [release](https://github.com/peternguyen69/glimmer-forge-ngram/releases/tag/fork-v0.3.5). It bundles `glimmer-forge.exe`, `glimmer-tui.exe`, the CUDA 13.1 runtime DLLs (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`), and this README - no CUDA Toolkit install needed on Windows, just an NVIDIA driver.
+**Portable exe** - download the latest `*.tui.zip` plus `SHA256SUMS.txt` from our [releases](https://github.com/peternguyen69/glimmer-forge-ngram/releases). It bundles `glimmer-forge.exe`, `glimmer-tui.exe`, the CUDA 13.1 runtime DLLs (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`), and this README - no CUDA Toolkit install needed on Windows, just an NVIDIA driver.
 
 **From source** - requirements and commands are upstream's: Rust 1.87+, CUDA 12/13, MSVC Build Tools 2022 (Windows) or `GLIMMER_CUDA_ARCH=sm_86` on Linux. On Windows, first enter a DevShell so `nvcc` and the MSVC toolchain are on `PATH` (PowerShell):
 
