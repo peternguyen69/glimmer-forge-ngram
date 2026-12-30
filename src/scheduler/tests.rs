@@ -2,7 +2,7 @@
 
 use super::admission::decode_reserve_pages;
 use super::asymmetric_interleave_plan;
-use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated};
+use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated, LogitRow};
 use super::prefill::prefill_boundary_cap;
 use super::state::{ActiveSeq, StreamEvent};
 use crate::chat::FastJsonGuard;
@@ -236,31 +236,34 @@ fn full_vocab_lse_logprob_is_exact_and_missing_token_fails() {
 
     let top_ids = [10i32, 20];
     let top_vals = [4.0f32, 2.0];
-    let (lp, tops) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 2).unwrap();
+    let row = |lse: f32| LogitRow { ids: &top_ids, vals: &top_vals, row_lse: lse, emitted_logit: None };
+    let (lp, tops) = compute_emitted_and_top_logprobs(20, &row(lse), 2).unwrap();
     let expected_20 = (2.0f64 - lse as f64) as f32;
     assert!((lp - expected_20).abs() < 1e-6, "got={} expected={}", lp, expected_20);
     assert_eq!(tops.len(), 2);
     assert_eq!(tops[0].0, 10);
     assert!((tops[0].1 - ((4.0f64 - lse as f64) as f32)).abs() < 1e-6);
 
-    let (lp1, tops1) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 1).unwrap();
+    let (lp1, tops1) = compute_emitted_and_top_logprobs(20, &row(lse), 1).unwrap();
     assert!((lp1 - expected_20).abs() < 1e-6);
     assert_eq!(tops1.len(), 1);
     assert_eq!(tops1[0].0, 10);
 
-    let (lp0, tops0) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 0).unwrap();
+    let (lp0, tops0) = compute_emitted_and_top_logprobs(20, &row(lse), 0).unwrap();
     assert!((lp0 - expected_20).abs() < 1e-6);
     assert!(tops0.is_empty());
 
-    assert!(compute_emitted_and_top_logprobs(999, &top_ids, &top_vals, lse, 2).is_err());
-    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, f32::NAN, 2).is_err());
-    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, -1e30f32, 2).is_err());
-    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, 1e25f32, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(999, &row(lse), 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &row(f32::NAN), 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &row(-1e30f32), 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &row(1e25f32), 2).is_err());
 
-    let (lp_clamp, _) = compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.99995, 1).unwrap();
+    let single = |v: f32| LogitRow { ids: &[10], vals: &[4.0], row_lse: v, emitted_logit: None };
+    let (lp_clamp, _) = compute_emitted_and_top_logprobs(10, &single(3.99995), 1).unwrap();
     assert_eq!(lp_clamp, 0.0);
-    assert!(compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.9, 1).is_err());
-    assert!(compute_emitted_and_top_logprobs(0, &[0, 10], &[-1e30, 4.0], lse, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &single(3.9), 1).is_err());
+    let mixed = LogitRow { ids: &[0, 10], vals: &[-1e30, 4.0], row_lse: lse, emitted_logit: None };
+    assert!(compute_emitted_and_top_logprobs(0, &mixed, 2).is_err());
 }
 
 #[test]
@@ -313,12 +316,15 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
     let (mut seq, mut rx) = test_seq(Vec::new(), 1);
     seq.prefill_done = true;
 
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some((&[2], &[1.0], 2.0))));
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some((&[1], &[1.0], 2.0))));
+    let row2 = LogitRow { ids: &[2], vals: &[1.0], row_lse: 2.0, emitted_logit: None };
+    let row1 = LogitRow { ids: &[1], vals: &[1.0], row_lse: 2.0, emitted_logit: None };
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some(row2)));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some(row1)));
     assert_eq!(seq.gen_tokens.len(), 0);
     assert_eq!(seq.logprobs.len(), 0);
 
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], 2.5))));
+    let row0 = LogitRow { ids: &[0], vals: &[2.0], row_lse: 2.5, emitted_logit: None };
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(row0)));
     assert_eq!(seq.gen_tokens.len(), 1);
     assert_eq!(seq.logprobs.len(), 1);
 
@@ -329,7 +335,8 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
     assert!(matches!(ev1, StreamEvent::Token { id: 1, logprob: None, .. }));
     assert!(matches!(ev2, StreamEvent::Token { id: 0, logprob: Some(_), .. }));
 
-    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], -1e30))));
+    let bad_row = LogitRow { ids: &[0], vals: &[2.0], row_lse: -1e30, emitted_logit: None };
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(bad_row)));
     assert!(seq.errored);
     assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Error(_)));
 }
@@ -498,4 +505,185 @@ fn vis_cache_enforces_byte_budget_and_tracks_bytes() {
     // Replace existing key updates total_bytes cleanly.
     cache.insert(1, small(4));
     assert_eq!(cache.total_bytes(), 4 * 2 + 2 * 4);
+}
+
+fn dirty_hidraft(seq: &mut ActiveSeq) {
+    seq.hidraft_staged_len = 99;
+    seq.hidraft_far_staged = true;
+    seq.hidraft_planned_pages = vec![1, 2, 3];
+    seq.hidraft_pending_off = 7;
+    seq.hidraft_pending_bytes = 9;
+}
+
+fn assert_hidraft_slot_cleared(seq: &ActiveSeq) {
+    assert_eq!(seq.hidraft_staged_len, 0);
+    assert!(!seq.hidraft_far_staged);
+    assert!(seq.hidraft_planned_pages.is_empty());
+    assert_eq!(seq.hidraft_pending_off, 0);
+    assert_eq!(seq.hidraft_pending_bytes, 0);
+}
+
+#[test]
+fn reset_hidraft_slot_state_clears_all_five_fields_and_preserves_tail() {
+    let mut seq = test_seq(vec![1; 16], 10).0;
+    seq.hidraft_tail = vec![42, 43];
+    dirty_hidraft(&mut seq);
+    seq.reset_hidraft_slot_state();
+    assert_hidraft_slot_cleared(&seq);
+    assert_eq!(seq.hidraft_tail, vec![42, 43]);
+}
+
+#[test]
+fn draft_pool_reclaim_and_grant_clear_all_five_hidraft_fields() {
+    use super::draft_pool::rebalance_draft_slots;
+    let mut victim = test_seq(vec![1; 100], 10).0;
+    victim.prefill_done = false;
+    victim.dflash_slot = Some(0);
+    victim.hidraft_tail = vec![1];
+    dirty_hidraft(&mut victim);
+    let mut decoder = test_seq(vec![1; 40], 30).0;
+    decoder.prefill_done = true;
+    decoder.dflash_slot = None;
+    dirty_hidraft(&mut decoder);
+    let mut active = vec![victim, decoder];
+    let mut free: Vec<usize> = Vec::new();
+    rebalance_draft_slots(&mut active, &mut free, 1);
+    assert_eq!(active[0].dflash_slot, None);
+    assert_hidraft_slot_cleared(&active[0]);
+    assert_eq!(active[0].hidraft_tail, vec![1]);
+    assert_eq!(active[1].dflash_slot, Some(0));
+    assert_hidraft_slot_cleared(&active[1]);
+    assert!(free.is_empty());
+}
+
+#[test]
+fn errored_seq_skips_radix_caching_and_suppresses_done() {
+    use super::admission::{should_cache_finish_prefix, should_emit_done};
+    use crate::radix::SNAP_MIN_TOKENS;
+    let mut seq = test_seq(vec![1; SNAP_MIN_TOKENS], SNAP_MIN_TOKENS).0;
+    seq.prefill_done = true;
+    seq.cache_prompt = true;
+    seq.history = vec![1; SNAP_MIN_TOKENS];
+    seq.pos = SNAP_MIN_TOKENS;
+    seq.errored = false;
+    assert!(should_cache_finish_prefix(&seq));
+    assert!(should_emit_done(&seq));
+    seq.errored = true;
+    assert!(!should_cache_finish_prefix(&seq));
+    assert!(!should_emit_done(&seq));
+    seq.errored = false;
+    seq.cache_prompt = false;
+    assert!(!should_cache_finish_prefix(&seq));
+    assert!(should_emit_done(&seq));
+}
+
+#[test]
+fn finalize_prefill_checkpoint_err_keeps_turn_ckpt_unsaved_and_restores_tail() {
+    use super::prefill::finalize_prefill_checkpoint;
+    let mut seq = test_seq(vec![1; 16], 16).0;
+    seq.turn_ckpt_saved = false;
+    seq.hidraft_base = None;
+    // Simulate the take into the Arc in save_prefill_checkpoint.
+    seq.hidraft_tail = Vec::new();
+    finalize_prefill_checkpoint(
+        &mut seq,
+        Err(anyhow::anyhow!("insert boom")),
+        Some(Arc::new(vec![1, 2, 3, 4])),
+        true,
+        false,
+    );
+    assert!(!seq.turn_ckpt_saved);
+    assert!(seq.hidraft_base.is_none());
+    assert_eq!(seq.hidraft_tail, vec![1, 2, 3, 4]);
+
+    let mut ok_seq = test_seq(vec![1; 16], 16).0;
+    ok_seq.hidraft_tail = Vec::new();
+    finalize_prefill_checkpoint(
+        &mut ok_seq,
+        Ok(()),
+        Some(Arc::new(vec![5, 6])),
+        true,
+        false,
+    );
+    assert!(ok_seq.turn_ckpt_saved);
+    assert_eq!(ok_seq.hidraft_base.as_ref().map(|a| a.as_slice()), Some(&[5, 6][..]));
+    assert!(ok_seq.hidraft_tail.is_empty());
+}
+
+#[test]
+fn batched_decode_oom_victim_prefers_prefill_done_decoders_over_prefillers() {
+    use super::admission::batched_decode_oom_victim_index;
+    // Innocent prefiller: newest req_id and gen_tokens.len() == 0.
+    let mut prefiller = test_seq(vec![1; 100], 10).0;
+    prefiller.req_id = 99;
+    prefiller.prefill_done = false;
+    prefiller.gen_tokens = Vec::new();
+    // Decoder with more generated tokens and an older req_id.
+    let mut decoder = test_seq(vec![1; 40], 30).0;
+    decoder.req_id = 2;
+    decoder.prefill_done = true;
+    decoder.gen_tokens = vec![7, 8, 9];
+    // Decoder with the fewest generated tokens among decoders.
+    let mut short_decoder = test_seq(vec![1; 40], 30).0;
+    short_decoder.req_id = 3;
+    short_decoder.prefill_done = true;
+    short_decoder.gen_tokens = vec![7];
+    let active = vec![prefiller, decoder, short_decoder];
+    assert_eq!(batched_decode_oom_victim_index(&active), 2);
+    // With only one decoder, it is evicted instead of the prefiller.
+    let mut prefiller2 = test_seq(vec![1; 100], 10).0;
+    prefiller2.req_id = 99;
+    prefiller2.prefill_done = false;
+    let mut decoder2 = test_seq(vec![1; 40], 30).0;
+    decoder2.req_id = 2;
+    decoder2.prefill_done = true;
+    decoder2.gen_tokens = vec![7, 8, 9];
+    assert_eq!(batched_decode_oom_victim_index(&[prefiller2, decoder2]), 1);
+    // No decoder: fall back to all of active, smallest gen, newest req_id.
+    let mut a = test_seq(vec![1; 100], 10).0;
+    a.req_id = 10;
+    a.gen_tokens = vec![1, 2];
+    let mut b = test_seq(vec![1; 100], 10).0;
+    b.req_id = 9;
+    b.gen_tokens = Vec::new();
+    let mut c = test_seq(vec![1; 100], 10).0;
+    c.req_id = 11;
+    c.gen_tokens = Vec::new();
+    assert_eq!(batched_decode_oom_victim_index(&[a, b, c]), 2);
+    assert_eq!(batched_decode_oom_victim_index(&[]), 0);
+}
+
+#[test]
+fn drafter_reload_attempt_allowed_gates_load_on_30s_cooldown() {
+    use super::admission::drafter_reload_attempt_allowed;
+    use std::time::Duration;
+    let now = Instant::now();
+    // No prior attempt: attempt immediately.
+    assert!(drafter_reload_attempt_allowed(None, now));
+    // Within 30s of a failed attempt: skip the load.
+    assert!(!drafter_reload_attempt_allowed(Some(now - Duration::from_secs(1)), now));
+    assert!(!drafter_reload_attempt_allowed(Some(now - Duration::from_secs(29)), now));
+    // At and after 30s: allowed again.
+    assert!(drafter_reload_attempt_allowed(Some(now - Duration::from_secs(30)), now));
+    assert!(drafter_reload_attempt_allowed(Some(now - Duration::from_secs(31)), now));
+    // A future timestamp (clock skew in tests) must not allow an attempt.
+    assert!(!drafter_reload_attempt_allowed(Some(now + Duration::from_secs(5)), now));
+}
+
+#[test]
+fn mid_burst_eos_desync_pos_ahead_of_history_is_not_cached() {
+    use super::admission::should_cache_finish_prefix;
+    use crate::radix::SNAP_MIN_TOKENS;
+    let mut seq = test_seq(vec![1; SNAP_MIN_TOKENS], SNAP_MIN_TOKENS + 3).0;
+    seq.prefill_done = true;
+    seq.cache_prompt = true;
+    seq.history = vec![1; SNAP_MIN_TOKENS];
+    seq.errored = false;
+    // pos advanced by full n_keep after an early EOS break.
+    assert_eq!(seq.pos, SNAP_MIN_TOKENS + 3);
+    assert!(!should_cache_finish_prefix(&seq));
+    seq.pos = SNAP_MIN_TOKENS - 1;
+    assert!(!should_cache_finish_prefix(&seq));
+    seq.pos = SNAP_MIN_TOKENS;
+    assert!(should_cache_finish_prefix(&seq));
 }

@@ -2,6 +2,7 @@
 //! endpoints, OpenAI/Anthropic schema fidelity, strict validation, and auth.
 
 use super::health::PROM_CONTENT_TYPE;
+use super::openai::{atem_tool_grammar_lark, response_format_type, validate_json_schema_meta};
 use super::stream::{format_openai_usage_chunk, format_prompt_progress_chunk};
 use super::types::{
     parse_anthropic_thinking, parse_default_reasoning_effort, parse_openai_logprobs_params,
@@ -13,9 +14,13 @@ use super::{
     build_router_with_options, constant_time_eq, record_raw_turn, AppState, ServerOptions,
 };
 use crate::chat::{
-    ChatMessage, MuseControlIds, ParsedAssistantOutput, ParsedToolCall, RawTurnCache,
+    assistant_turn_key, canonical_assistant_turn_key, declared_tool_names, ChatMessage,
+    MuseControlIds, ParsedAssistantOutput, ParsedToolCall, RawTurnCache, RawTurnKey,
+    RAW_TURN_CACHE_MAX_ENTRIES,
 };
-use crate::scheduler::{EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent};
+use crate::scheduler::{
+    initial_req_id, EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent,
+};
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -56,6 +61,10 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
         kv_disk_restores_total: AtomicU64::new(16),
         kv_disk_errors_total: AtomicU64::new(17),
         kv_disk_evictions_total: AtomicU64::new(18),
+        kv_disk_dropped_total: AtomicU64::new(19),
+        kv_disk_free_bytes: AtomicU64::new(0),
+        kv_disk_reserve_bytes: AtomicU64::new(0),
+        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 12],
         kv_disk_bytes: AtomicU64::new(16384),
         max_ctx: 131072,
         max_slots: 4,
@@ -69,7 +78,7 @@ fn make_test_state() -> (Arc<AppState>, mpsc::UnboundedReceiver<GenRequest>) {
         sched: EngineSchedulerHandle {
             req_tx,
             metrics: make_metrics("muse-test"),
-            next_id: AtomicU64::new(0),
+            next_req_id: AtomicU64::new(initial_req_id()),
         },
         aliases: vec!["muse-test".to_string()],
         raw_turn_cache: RwLock::new(RawTurnCache::default()),
@@ -249,6 +258,55 @@ fn record_raw_turn_inserts_canonical_and_streamed_fingerprints() {
     assert!(chunk.contains("Run it."));
 }
 
+/// Record one turn through `record_raw_turn` and return its distinct aliases.
+fn record_turn(cache: &RwLock<RawTurnCache>, reasoning: &str, content: &str, command: &str, raw: &str) -> Vec<RawTurnKey> {
+    let tools = vec![json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})];
+    let parsed = ParsedAssistantOutput {
+        reasoning: Some(reasoning.to_string()), content: content.to_string(),
+        tool_calls: vec![ParsedToolCall { id: "call_1_1".to_string(), name: "bash.bash".to_string(), arguments: format!(" {{ \"command\" : \"{command}\" }} ") }],
+    };
+    let (rc, sc) = (format!("\n{reasoning}\n"), format!("\n{content}\n"));
+    record_raw_turn(cache, true, raw, Some(&rc), Some(&sc), &parsed, Some(&tools));
+    let calls: Vec<(String, String)> = parsed.tool_calls.iter().map(|tc| (tc.name.clone(), tc.arguments.clone())).collect();
+    let declared = declared_tool_names(Some(&tools));
+    let r = parsed.reasoning.as_deref().unwrap_or("");
+    let candidates = [
+        assistant_turn_key(r, &parsed.content, &calls),
+        canonical_assistant_turn_key(r, &parsed.content, &calls, &declared),
+        assistant_turn_key(&rc, &sc, &calls),
+        canonical_assistant_turn_key(&rc, &sc, &calls, &declared),
+    ];
+    candidates.into_iter().fold(Vec::new(), |mut keys, key| {
+        if !keys.contains(&key) { keys.push(key); }
+        keys
+    })
+}
+
+#[test]
+fn record_raw_turn_with_multiple_aliases_is_one_entry() {
+    let cache = RwLock::new(RawTurnCache::default());
+    let raw = "R".repeat(2048);
+    let keys = record_turn(&cache, "Main plan.", "Main content.", "pwd", &raw);
+    assert!((3..=4).contains(&keys.len()), "expected parsed/canonical/streamed aliases");
+    let guard = cache.read().unwrap();
+    assert_eq!(guard.len(), 1, "all aliases must map to one unique turn");
+    assert!(raw.len() <= guard.total_bytes() && guard.total_bytes() < raw.len() * 2, "charged once, not per alias");
+    for key in &keys { assert_eq!(guard.get(key).unwrap().raw, raw); }
+}
+
+#[test]
+fn record_raw_turn_main_survives_heavy_subagent_interleaving() {
+    let cache = RwLock::new(RawTurnCache::default());
+    let main_keys = record_turn(&cache, "Main plan.", "Main content.", "pwd", "RAW-MAIN");
+    for i in 0..600 {
+        record_turn(&cache, &format!("Subagent {i} plan."), &format!("Subagent {i} notes."), &format!("work {i}"), &format!("RAW-SUBAGENT-{i}"));
+        if i == 199 { assert_eq!(cache.read().unwrap().len(), 201); } // 201 unique turns, not up to 800 alias slots
+        if i % 50 == 49 { assert_eq!(cache.read().unwrap().get(&main_keys[i % main_keys.len()]).unwrap().raw, "RAW-MAIN"); }
+    }
+    assert_eq!(cache.read().unwrap().len(), RAW_TURN_CACHE_MAX_ENTRIES);
+    for key in &main_keys { assert_eq!(cache.read().unwrap().get(key).unwrap().raw, "RAW-MAIN"); }
+}
+
 #[test]
 fn return_progress_req_and_sse_chunk_match_llama_cpp_shape() {
     let req_default: ChatCompletionReq =
@@ -402,6 +460,10 @@ fn usage_chunk_preserves_created_reasoning_tokens_and_timings() {
 #[tokio::test]
 async fn prometheus_metrics_and_no_metrics_json() {
     let (state, _rx) = make_test_state();
+    // reason 0 = low_space (page idx 0, snap idx 1), reason 1 = cap_full.
+    state.sched.metrics.kv_disk_drops_by_reason[0].store(7, Ordering::Relaxed);
+    state.sched.metrics.kv_disk_drops_by_reason[1].store(3, Ordering::Relaxed);
+    state.sched.metrics.kv_disk_drops_by_reason[3].store(5, Ordering::Relaxed);
     let telemetry = Arc::new(PromTelemetry::default());
     telemetry.set_kv_pages(256, 1024, 128);
     telemetry.preemptions_total.store(2, Ordering::Relaxed);
@@ -428,6 +490,14 @@ async fn prometheus_metrics_and_no_metrics_json() {
     assert_eq!(status, 200);
     assert_eq!(ct, PROM_CONTENT_TYPE);
     assert!(!body.contains("gpu_cache_usage_perc"));
+    // Labeled drop family: exactly one HELP/TYPE, raw reason/kind labels
+    // with no `model_name=` wrapper on these samples.
+    assert_eq!(body.matches("# HELP forge_kv_disk_drops_by_reason_total ").count(), 1);
+    assert_eq!(body.matches("# TYPE forge_kv_disk_drops_by_reason_total counter").count(), 1);
+    assert!(body.contains("forge_kv_disk_drops_by_reason_total{reason=\"low_space\",kind=\"page\"} 7"));
+    assert!(body.contains("forge_kv_disk_drops_by_reason_total{reason=\"low_space\",kind=\"snap\"} 3"));
+    assert!(body.contains("forge_kv_disk_drops_by_reason_total{reason=\"cap_full\",kind=\"snap\"} 5"));
+    assert!(!body.contains("forge_kv_disk_drops_by_reason_total{model_name="));
 
     for expected in [
         "vllm:num_requests_running{model_name=\"muse-test\"} 1",
@@ -464,6 +534,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "forge_kv_disk_restores_total 16",
         "forge_kv_disk_errors_total 17",
         "forge_kv_disk_evictions_total 18",
+        "forge_kv_disk_dropped_total 19",
         "forge_kv_disk_bytes 16384",
         "forge_spec_steps_total 10",
         "forge_spec_accepted_total 25",
@@ -745,4 +816,186 @@ async fn bearer_and_x_api_key_auth_middleware() {
     ).await;
     assert_eq!(s, 200);
     handle.abort();
+}
+
+#[test]
+fn json_schema_meta_validation_rejects_non_bool_strict_and_empty_name() {
+    assert!(validate_json_schema_meta(&json!({"type": "json_schema"})).is_ok());
+    assert!(validate_json_schema_meta(
+        &json!({"type": "json_schema", "json_schema": {"name": "out", "strict": true, "schema": {}}})
+    )
+    .is_ok());
+    for strict in [json!("yes"), json!(1), json!(null), json!([])] {
+        let err = validate_json_schema_meta(&json!({
+            "type": "json_schema",
+            "json_schema": {"name": "out", "strict": strict, "schema": {}}
+        }))
+        .unwrap_err();
+        assert!(err.contains("strict"), "unexpected error: {err}");
+    }
+    for name in [json!(""), json!("   "), json!(42), json!(null), json!(true)] {
+        let err = validate_json_schema_meta(&json!({
+            "type": "json_schema",
+            "json_schema": {"name": name, "schema": {}}
+        }))
+        .unwrap_err();
+        assert!(err.contains("name"), "unexpected error: {err}");
+    }
+}
+
+#[tokio::test]
+async fn response_format_without_grammar_engine_is_explicit_503() {
+    // Default ServerOptions has no tokenizer, so HttpState.grammar is None.
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(
+        state,
+        ServerOptions {
+            started_unix: 1770000500,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let headers = [("Content-Type", "application/json")];
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#),
+    )
+    .await;
+    assert_eq!(s, 503, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "server_error");
+    assert!(
+        err["error"]["message"].as_str().unwrap_or("").contains("grammar engine unavailable"),
+        "body: {b}"
+    );
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"out","strict":true,"schema":{"type":"object"}}}}"#),
+    )
+    .await;
+    assert_eq!(s, 503, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert!(
+        err["error"]["message"].as_str().unwrap_or("").contains("grammar engine unavailable"),
+        "body: {b}"
+    );
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"out","strict":"yes","schema":{"type":"object"}}}}"#),
+    )
+    .await;
+    assert_eq!(s, 400, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["param"], "response_format");
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"","schema":{"type":"object"}}}}"#),
+    )
+    .await;
+    assert_eq!(s, 400, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["param"], "response_format");
+
+    handle.abort();
+}
+
+#[test]
+fn response_format_type_rejects_malformed_shapes() {
+    for bad in [json!("str"), json!(123), json!(true), json!({}), json!({"type": 123}), json!({"type": ""}), json!({"type": null}), json!({"type": ["text"]})] {
+        assert!(response_format_type(&bad).is_err(), "{bad} must be rejected");
+    }
+    for (good, want) in [("text", "text"), ("json_object", "json_object"), ("json_schema", "json_schema"), ("bogus", "bogus")] {
+        assert_eq!(response_format_type(&json!({"type": good})), Ok(want));
+    }
+}
+
+#[test]
+fn atem_tool_grammar_lark_rejects_tools_without_valid_names() {
+    const MSG: &str = "tools must declare at least one valid tool name when GLIMMER_ATEM_GRAMMAR=1";
+    for tools in [vec![], vec![json!("not-a-tool")], vec![json!({"type": "function", "function": {}})], vec![json!({"type": "function", "function": {"name": ""}})], vec![json!({"type": "function", "function": {"name": 42}})] ] {
+        assert_eq!(atem_tool_grammar_lark(&tools).unwrap_err(), MSG);
+    }
+    let ok = atem_tool_grammar_lark(&[json!({"type": "function", "function": {"name": "web", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}})]).unwrap();
+    let lark = ok;
+    assert!(lark.contains("invoke_0"), "unexpected grammar: {lark}");
+}
+
+#[tokio::test]
+async fn response_format_malformed_is_400_over_http() {
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(state, ServerOptions { started_unix: 1770000500, ..ServerOptions::default() }).await;
+    let headers = [("Content-Type", "application/json")];
+    for rf in [r#""str""#, r#"{"type": 123}"#, r#"{"type": ""}"#, r#"{"type": null}"#, r#"{}"#] {
+        let (s, _, b) = http_req(addr, "POST", "/v1/chat/completions", &headers, Some(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"response_format":{}}}"#, rf))).await;
+        assert_eq!(s, 400, "rf={rf} body: {b}");
+        let err: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        assert_eq!(err["error"]["param"], "response_format");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn non_stream_dropped_scheduler_channel_is_error_not_200() {
+    let (state, mut req_rx) = make_test_state();
+    // Drop every GenRequest (and its tx) without sending Done: the
+    // non-streaming handlers must surface a server error, never 200.
+    tokio::spawn(async move { while let Some(_req) = req_rx.recv().await {} });
+    let (addr, handle) = spawn_server(state, ServerOptions { started_unix: 1770000500, ..ServerOptions::default() }).await;
+    let headers = [("Content-Type", "application/json")];
+    let (s, _, b) = http_req(addr, "POST", "/v1/chat/completions", &headers, Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#)).await;
+    assert!(matches!(s, 500 | 503), "openai dropped-channel status must be 500/503, got {s}: {b}");
+    assert!(b.contains("inference stream closed unexpectedly"), "openai body: {b}");
+    let (s, _, b) = http_req(addr, "POST", "/v1/messages", &headers, Some(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#)).await;
+    assert!(matches!(s, 500 | 503), "anthropic dropped-channel status must be 500/503, got {s}: {b}");
+    assert!(b.contains("inference stream closed unexpectedly"), "anthropic body: {b}");
+    handle.abort();
+}
+
+#[test]
+fn initial_req_id_is_non_legacy_and_monotonic_increments_are_distinct() {
+    let seed = initial_req_id();
+    assert!(seed >= 1_000_000, "initial_req_id() must be >= 1_000_000, got {seed}");
+    assert!(initial_req_id() >= 1_000_000);
+
+    // Mirror EngineSchedulerHandle::submit: fetch_add(1) + 1, seeded.
+    let counter = AtomicU64::new(seed);
+    let ids: Vec<u64> = (0..8).map(|_| counter.fetch_add(1, Ordering::Relaxed) + 1).collect();
+    for w in ids.windows(2) {
+        assert!(w[1] > w[0], "req ids must be strictly increasing: {ids:?}");
+    }
+    let mut distinct = ids.clone();
+    distinct.sort_unstable(); distinct.dedup();
+    assert_eq!(distinct.len(), ids.len(), "req ids must be distinct: {ids:?}");
+    assert!(ids.iter().all(|id| *id > seed && *id >= 1_000_000));
+
+    let call_ids: Vec<String> = ids.iter().map(|id| format!("call_{id}_1")).collect();
+    let mut sorted = call_ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), call_ids.len());
+    for id in &ids {
+        let call_id = format!("call_{id}_1");
+        let parsed: u64 = call_id.trim_start_matches("call_").split('_').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        assert_eq!(parsed, *id);
+        assert!(parsed >= 1_000_000, "call id {call_id} must not be a legacy low id");
+    }
 }

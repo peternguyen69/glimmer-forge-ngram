@@ -182,7 +182,7 @@ pub(crate) fn record_raw_turn(
         .trim_end_matches("<|eom|>")
         .trim_end_matches("<|end_of_text|>");
     // Single source of truth: the 256 KiB RawTurnCache entry cap (not a
-    // local duplicate); RawTurnCache::insert enforces it again on write.
+    // local duplicate); RawTurnCache::insert_aliases enforces it again on write.
     if raw_clean.is_empty() || raw_clean.len() > RAW_TURN_CACHE_MAX_ENTRY_BYTES {
         return;
     }
@@ -227,9 +227,10 @@ pub(crate) fn record_raw_turn(
         );
     }
     if let Ok(mut guard) = cache.write() {
-        for k in keys {
-            guard.insert(k, entry.clone());
-        }
+        // One deduplicated insert_aliases call stores the payload once and
+        // registers all parsed, canonical, and streamed aliases for that
+        // single turn.
+        guard.insert_aliases(&keys, entry);
     }
 }
 
@@ -275,20 +276,6 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
     open.merge(protected)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(ctx)
-}
-
-#[allow(dead_code)]
-pub fn build_router(state: Arc<AppState>) -> Router {
-    build_router_with_options(state, ServerOptions::default())
-}
-
-#[allow(dead_code)]
-pub fn build_router_with_key(state: Arc<AppState>, api_key: Option<String>) -> Router {
-    let opts = ServerOptions {
-        api_key,
-        ..ServerOptions::default()
-    };
-    build_router_with_options(state, opts)
 }
 
 pub async fn run_http_server_with_options(

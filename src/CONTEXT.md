@@ -7,24 +7,34 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 - Single binary crate: `src/main.rs` (thin entry point: `Cli`/`Cmd` clap
   structs, `parse_lora_scaled`, and `main()` subcommand dispatch) declares
-  every top-level module (`main.rs:3-19`: `chat`, `cli`, `config`, `cuda`,
+  every top-level module (`main.rs:3-22`: `chat`, `cli`, `config`, `cuda`,
   `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`, `scheduler`,
-  `selftest`, `server`, `spec`, `tokenizer`, `video` (+ `video_tests`),
+  `selftest`, `server`, `spec`, `spec_grow`, `tokenizer`, `video` (with
+  `video_tests` as a child test module declared via `#[path]` in `video.rs`),
   `vision`, `weights`).
   Submodules live under `src/iq/`, `src/radix/`, `src/scheduler/`, `src/dflash/`,
   `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`, `src/server/`,
   `src/engine/`, and `src/ffi/`.
 - `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
   unchanged): `control` (control IDs, channel segmentation), `template`
-  (ATEM rendering), `render_tools` (tool-block rendering), `raw_turn_cache`,
+  (ATEM rendering; `render_tools::record_assistant_tool_ids` is called as
+  the render loop visits each assistant message, so tool-id scoping is
+  causal and a later turn reusing an earlier `tool_call_id` for a
+  different tool cannot rewrite earlier tool outputs), `render_tools`
+  (tool-block rendering), `raw_turn_cache`,
   `schema`, `atem_tags` (`quick-xml` tag parsing), `atem_parser`,
   `atem_grammar` (opt-in `llguidance` Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`),
-  `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement),
+  `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement:
+  cached `mask()` allowed-token mask, checked `try_advance_token`, and
+  `rollback` for speculative-tree traversal; `JSON_WHITESPACE` bounds
+  inter-token whitespace to 64 chars as the default `x-guidance`, and a
+  user-supplied `x-guidance` overrides it),
   plus `tests*` test suites. Crate-backed plumbing across `src/`:
   `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
   `data-url` (image/video data URIs), `lru` (CUDA-graph caches in
   `engine/graph.rs` and `dflash/draft.rs`, `VisCache` in
-  `scheduler/admission.rs`, and `radix/ram_tier.rs`),
+  `scheduler/admission.rs`, `radix/ram_tier.rs`, `RawTurnCache` in
+  `chat/raw_turn_cache.rs`, and the encode cache in `tokenizer.rs`),
   `xxhash-rust` (`xxh3`: disk record checksums and sampled-GGUF layout
   fingerprints in `radix/disk_tier.rs`, `xxh3_128` checksums in
   `radix/ram_tier.rs`),
@@ -37,7 +47,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`),
   `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`),
   plus `tests`; the router, `auth_middleware`, `run_http_server_with_options`,
-  `ServerOptions`, and `AppState` live in `mod.rs`.
+  `ServerOptions`, and `AppState` live in `mod.rs`. `openai` validates
+  `response_format` strictly (`json_object` and Draft 2020-12 `json_schema`
+  via `llguidance`), returning 400 for invalid/unsupported values and 503
+  when the grammar engine is unavailable.
 - `ffi/` (via `src/ffi/mod.rs` re-exports, so `crate::ffi::*` is unchanged)
   is the sole Rust/CUDA bridge: `extern "C"` declarations whose `TokenMeta`
   layout (`ffi/mod.rs:15-16`) is compile-time asserted to 32 bytes and must
@@ -51,19 +64,29 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
   `launch_*` helpers): `kv_pool`, `kv_groups` (host-built variable-group
   shared-KV plan), `scratch`, `forward_q4tc` (+ `q4tc_layers` per-layer loop),
-  `forward_iq`, `lm_head` (chunked `lm_head` tail reusing 64-row scratch),
+  `forward_iq`, `lm_head` (chunked `lm_head` tail reusing
+  `scratch.max_logit_rows` scratch, plus `masked_topk_row` full-vocab
+  fallback over `logits_raw` under a `json_guard` mask when no top-64
+  candidate is allowed),
   `graph`, `bench_ops`, `bench_layers` (per-layer launch helpers for the
   all-52-layer profiler), `bench_roofline` (all-52-layer per-op profiler + RTX
   3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
   and the main loop): `state` (request/event/metrics types, `ActiveSeq`,
-  scheduler handle), `admission` (`prepare_request`, queue admission with
+  scheduler handle; `next_req_id` is seeded by `initial_req_id()` from the
+  wall clock and process id, floor `1_000_000`, so `call_<req_id>_<idx>`
+  ids do not collide with legacy low ids after a restart), `admission` (`prepare_request`, queue admission with
   Radix prefix matching, retirement/cleanup), `prefill` (chunked and
-  short-prompt batched prefill), `draft_pool` (fair value-aware dynamic
-  draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `decode_plain`,
+  short-prompt batched prefill), `prefill_pack` (multi-sequence 16-aligned
+  packed prefill for `128..=4096`-token prompts), `draft_pool` (fair value-aware dynamic
+  draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `spec_kblk`
+  (draft block-length selection for batched verify waves), `spec_mixed`
+  (mixed-step decode dispatch and HiDraft pending flush), `decode_plain`,
   `json_rows` (JSON-mode candidate filtering for single rows and draft trees so
-  JSON requests speculate cleanly without silent prompt-tail schema injection),
-  and `logprobs`.
+  JSON requests speculate cleanly without silent prompt-tail schema injection,
+  with full-vocab fallback when no top-64 candidate is allowed), and
+  `logprobs` (pre-mask full-vocab `row_lse` logprobs; `LogitRow.emitted_logit`
+  carries the exact logit for a fallback token outside the top-`k` row).
 - `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
   `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
   weight packing), `draft` (tap injection and `draft_block*`), `graph`
@@ -84,7 +107,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
   (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
   (`run_vision_test`), `serve` (`run_serve`), plus `tests.rs` and `qe_tests.rs`
-  parity suites. The `Bench` subcommand is a one-line `run_fast_roi_bench`
+  parity suites and `doc_recipe_tests.rs` (clap parsing of all `README.md` and `docs/SERVING_PROFILES.md` CLI snippets). The `Bench` subcommand is a one-line `run_fast_roi_bench`
   dispatch in `main.rs`.
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
   shared helpers): `gemm_q4tc` (Q4TC/Q4TC_QE GEMM parity, sections 1A-1D),
@@ -92,25 +115,46 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
   `attn_logprobs`.
 - `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
-  `RadixKvManager`, `SNAP_MIN_TOKENS`, `resolve_snap_budget_bytes`): `blocks`
-  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks),
+  `RadixKvManager`, `SNAP_MIN_TOKENS`, `SNAP_SYSTEM_MIN_TOKENS` (`= 128`,
+  the lower minimum for `SnapTier::System` checkpoints), `SnapTier`,
+  `resolve_snap_budget_bytes`): `blocks`
+  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
+  with `PendingDisk` commit-after-write state while a tracked disk write is in
+  flight),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
-  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, `keep`
+  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
   priority for turn checkpoints and system-prompt boundaries with fairness),
   `ram_tier` (byte-budgeted host-RAM tier: `lru` caches for KV pages and
   snaps, `xxh3_128` checksums; disabled at budget 0),
   `disk_tier` (disk tier for KV pages and SWA-only snaps, never DFlash
-  K/V: `xxh3_128` record checksums and an `xxh3` layout fingerprint from
-  sampled 1 MiB GGUF start/middle/end reads plus layout fields), and
-  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
-  upgrade).
+  K/V: header-authenticated format v2 (`KV_DISK_FORMAT_VERSION = 2`, header
+  `hash` covered by the `xxh3_128` checksum over the header prefix plus the
+  payload; files with a different header version are purged on scan, with no
+  v1 shim), deficit-bounded leaf-first reserve eviction defending
+  `serve --kv-cache-disk-min-free-gib` / `GLIMMER_KV_DISK_MIN_FREE_MIB` with
+  a default reserve of 1/16 of the volume clamped to 8-32 GiB and
+  shared-volume unwinnable-deficit preservation with 60 s throttled `WARN`,
+  `PendingDisk` promotion to `Disk` only on writer commit ack, dropped
+  hashes reconciled out of `disk_persisted`/`disk_snaps` via
+  `reconcile_disk_drops`, with `disk_dropped()` counting drops), and
+  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
+  upgrade, true snap-independent `structural_prefix_len`, restore-time
+  `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on
+  every exit path, and bounded checkpoint retry on `spilled_page_missing`
+  (`MAX_RESTORE_RETRIES = 8`)), and `tests`
+  (end-to-end radix regression: interleaved SnapCache disk-spill, structural
+  prefix diag, corrupt-snap fallback, `evict_one_leaf` cleanup, and restart
+  recovery).
+- `spec.rs`: `SpecGovernor::new(is_mixed)` pauses at `1.4` tokens/step for
+  Q4TC and `1.75` for MixedIq.
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
   owns model execution; `scheduler/` owns request scheduling; `server/` owns
   the HTTP surface; `iq/` owns MixedIq packing/tables/reference dequant.
 
 ## Invariants
 
+- **Cross-state index consistency:** any change that expands which block states can own an entry in `disk_snaps` or `disk_persisted` must audit every read, eviction, prune, and drop site (`evict_one_leaf`, `prune_spilled_block`, `reconcile_disk_drops`) in the same pass.
 - **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
   paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
   plumbing (grammars, XML, data URLs, LRU caches, tempfiles, subprocess

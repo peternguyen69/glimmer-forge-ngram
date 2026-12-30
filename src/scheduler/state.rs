@@ -9,7 +9,7 @@ use crate::spec::{AsyncSuffixDrafter, SampleParams, SpecGovernor};
 use crate::vision::EncodedImage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use tokio::sync::mpsc;
 
@@ -58,6 +58,19 @@ pub enum StreamEvent {
     Error(String),
 }
 
+/// Disk drop reasons in `DiskDropReason::as_index` order (see
+/// `src/radix/disk_tier.rs`); index `reason * 2 + kind` into
+/// `ServerMetrics::kv_disk_drops_by_reason`.
+pub const DISK_DROP_REASON_NAMES: [&str; 6] = [
+    "low_space",
+    "cap_full",
+    "oversize",
+    "io_error",
+    "queue_full",
+    "closed",
+];
+pub const DISK_DROP_KIND_NAMES: [&str; 2] = ["page", "snap"];
+
 pub struct ServerMetrics {
     pub requests_total: AtomicU64,
     pub active_seqs: AtomicU64,
@@ -88,6 +101,12 @@ pub struct ServerMetrics {
     pub kv_disk_restores_total: AtomicU64,
     pub kv_disk_errors_total: AtomicU64,
     pub kv_disk_evictions_total: AtomicU64,
+    pub kv_disk_dropped_total: AtomicU64,
+    pub kv_disk_free_bytes: AtomicU64,
+    pub kv_disk_reserve_bytes: AtomicU64,
+    /// Indexed `[reason * 2 + kind]`, reasons in
+    /// `DISK_DROP_REASON_NAMES` order, kinds `0 = page`, `1 = snap`.
+    pub kv_disk_drops_by_reason: [AtomicU64; 12],
     pub kv_disk_bytes: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
@@ -118,6 +137,10 @@ impl ServerMetrics {
         disk_errors: u64,
         disk_evictions: u64,
         disk_bytes: u64,
+        disk_dropped: u64,
+        disk_free_bytes: u64,
+        disk_reserve_bytes: u64,
+        disk_drops_by_reason: &[[u64; 2]; 6],
     ) {
         self.dflash_strips_total.store(dflash_strips, Ordering::Relaxed);
         self.kv_ram_spills_total.store(ram_spills, Ordering::Relaxed);
@@ -129,6 +152,14 @@ impl ServerMetrics {
         self.kv_disk_errors_total.store(disk_errors, Ordering::Relaxed);
         self.kv_disk_evictions_total.store(disk_evictions, Ordering::Relaxed);
         self.kv_disk_bytes.store(disk_bytes, Ordering::Relaxed);
+        self.kv_disk_dropped_total.store(disk_dropped, Ordering::Relaxed);
+        self.kv_disk_free_bytes.store(disk_free_bytes, Ordering::Relaxed);
+        self.kv_disk_reserve_bytes.store(disk_reserve_bytes, Ordering::Relaxed);
+        for (reason, kinds) in disk_drops_by_reason.iter().enumerate() {
+            for (kind, value) in kinds.iter().enumerate() {
+                self.kv_disk_drops_by_reason[reason * 2 + kind].store(*value, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -201,6 +232,23 @@ pub(super) struct ActiveSeq {
     pub(super) errored: bool,
     pub(super) first_emitted: bool,
 }
+
+impl ActiveSeq {
+    /// Clear all per-slot HiDraft staging state. Slot ownership changes
+    /// (reclaim, grant, vision-swap DFlash drop) must go through this one
+    /// method so a stale `hidraft_staged_len` / planned pages / pending
+    /// capture slice from a previous slot can never be reused under a
+    /// new one. `hidraft_base` / `hidraft_tail` are content, not slot
+    /// state, and are deliberately preserved.
+    pub(super) fn reset_hidraft_slot_state(&mut self) {
+        self.hidraft_staged_len = 0;
+        self.hidraft_far_staged = false;
+        self.hidraft_planned_pages.clear();
+        self.hidraft_pending_off = 0;
+        self.hidraft_pending_bytes = 0;
+    }
+}
+
 pub(super) fn flush_hidraft_pending(
     eng: &GlimmerEngine,
     df: &DFlash2Drafter,
@@ -220,12 +268,30 @@ pub(super) fn flush_hidraft_pending(
 pub struct EngineSchedulerHandle {
     pub req_tx: mpsc::UnboundedSender<GenRequest>,
     pub metrics: Arc<ServerMetrics>,
-    pub next_id: AtomicU64,
+    pub next_req_id: AtomicU64,
+}
+
+/// Seed for the request-id counter, sampled once at process start.
+///
+/// `EngineSchedulerHandle::submit` hands out `fetch_add(1) + 1`, so seeding
+/// the counter above every legacy low id keeps `call_<req_id>_<idx>` ids
+/// from `atem_parser` from colliding with ids minted before a server
+/// restart. The seed grows with elapsed time since 2023-01-01 and mixes in
+/// the process id, with a floor of `1_000_000`.
+pub fn initial_req_id() -> u64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let elapsed = secs.saturating_sub(1_700_000_000);
+    let seed = elapsed.saturating_mul(1_048_576)
+        ^ ((std::process::id() as u64 & 0xFFF) << 8);
+    seed.max(1_000_000)
 }
 
 impl EngineSchedulerHandle {
     pub fn submit(&self, mut req: GenRequest) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
         req.id = id;
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         let _ = self.req_tx.send(req);

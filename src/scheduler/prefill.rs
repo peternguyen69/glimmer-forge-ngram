@@ -1,11 +1,11 @@
 //! Chunked prefill and short-prompt batched prefill, plus shared sampling and page allocation.
 
 use super::json_rows::allowed_candidates;
-use super::logprobs::emit_seq_token_isolated;
+use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::state::ActiveSeq;
 use crate::chat::FastJsonGuard;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
-use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
+use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE, MAX_TOPK};
 use crate::ffi::TokenMeta;
 use crate::radix::{RadixKvManager, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
 use crate::spec::{exp_race_draw, target_dist, SampleParams};
@@ -19,23 +19,38 @@ pub(super) fn sample_with_guard(
     params: &SampleParams,
     abs_pos: usize,
     guard: &mut FastJsonGuard,
-    tok: &Tokenizer,
-) -> Result<u32> {
+    eng: &mut GlimmerEngine,
+    logit_row_idx: usize,
+) -> Result<(u32, Option<f32>)> {
     if !guard.enabled {
         let dist = target_dist(ids, vals, params);
-        return Ok(if params.temperature <= 1e-5 {
-            dist[0].0
-        } else {
-            exp_race_draw(&dist, params.seed, abs_pos).0
-        });
+        return Ok((
+            if params.temperature <= 1e-5 {
+                dist[0].0
+            } else {
+                exp_race_draw(&dist, params.seed, abs_pos).0
+            },
+            None,
+        ));
     }
-    let (f_ids, f_vals) = allowed_candidates(ids, vals, guard, tok)?;
+    let mut fallback = |mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(logit_row_idx, mask, MAX_TOPK);
+    let (f_ids, f_vals, used_fallback) = allowed_candidates(ids, vals, guard, Some(&mut fallback))?;
     let dist = target_dist(&f_ids, &f_vals, params);
-    Ok(if params.temperature <= 1e-5 {
+    let chosen = if params.temperature <= 1e-5 {
         dist[0].0
     } else {
         exp_race_draw(&dist, params.seed, abs_pos).0
-    })
+    };
+    let emitted_logit = if used_fallback {
+        f_ids
+            .iter()
+            .zip(f_vals.iter())
+            .find(|(&id, _)| id >= 0 && id as u32 == chosen)
+            .map(|(_, &v)| v)
+    } else {
+        None
+    };
+    Ok((chosen, emitted_logit))
 }
 
 /// Longest tail searched for the `< |eot|>` that precedes the generation
@@ -230,6 +245,41 @@ pub(super) fn checkpoint_tier(is_turn_ckpt: bool, is_system_end: bool, cache_pro
     }
 }
 
+/// Apply the outcome of `rkv.insert_prefix_with_tier` for a prefill
+/// checkpoint. On `Ok`, publish a taken HiDraft tail as `hidraft_base`
+/// and (for a real turn checkpoint) set `turn_ckpt_saved`. On `Err`,
+/// log a warning, restore `hidraft_tail` from the Arc, and leave both
+/// `hidraft_base` and `turn_ckpt_saved` untouched so a later retry or
+/// `finish_prefill_seq` can still save the checkpoint.
+pub(super) fn finalize_prefill_checkpoint(
+    seq: &mut ActiveSeq,
+    insert_result: Result<()>,
+    hd_snap: Option<Arc<Vec<u8>>>,
+    is_turn_ckpt: bool,
+    thin_only: bool,
+) {
+    match insert_result {
+        Ok(()) => {
+            if let Some(arc) = hd_snap {
+                seq.hidraft_base = Some(arc);
+            }
+            if is_turn_ckpt && !thin_only {
+                seq.turn_ckpt_saved = true;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "save_prefill_checkpoint: insert_prefix_with_tier failed (turn_ckpt={}, thin_only={}): {e:#}",
+                is_turn_ckpt,
+                thin_only
+            );
+            if let Some(arc) = hd_snap {
+                seq.hidraft_tail = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
+            }
+        }
+    }
+}
+
 pub(super) fn save_prefill_checkpoint(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -247,20 +297,22 @@ pub(super) fn save_prefill_checkpoint(
     // tail, and they never satisfy the turn-checkpoint obligation.
     let thin_only = is_thin_ckpt && !is_turn_ckpt && !is_system_end;
     let aligned = (seq.pos / 16) * 16;
-    // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
+    // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume
+    // hidraft_tail early at a system < |eot|>!). Take the tail into the
+    // Arc now, but only publish it as `hidraft_base` on `Ok` below: on
+    // `Err` the helper restores the tail so a retry or
+    // `finish_prefill_seq` can still save the checkpoint.
     let hd_snap = if !thin_only
         && is_turn_ckpt
         && seq.hidraft_enabled
         && seq.hidraft_base.is_none()
         && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES
     {
-        let arc = Arc::new(std::mem::take(&mut seq.hidraft_tail));
-        seq.hidraft_base = Some(Arc::clone(&arc));
-        Some(arc)
+        Some(Arc::new(std::mem::take(&mut seq.hidraft_tail)))
     } else {
         None
     };
-    let _ = rkv.insert_prefix_with_tier(
+    let insert_result = rkv.insert_prefix_with_tier(
         eng,
         if thin_only || !(seq.dflash_slot.is_some() && seq.df_ring_seeded > 0) {
             None
@@ -271,12 +323,10 @@ pub(super) fn save_prefill_checkpoint(
         &seq.page_tbl,
         seq.swa_slot,
         seq.dflash_slot,
-        if thin_only { None } else { hd_snap },
+        if thin_only { None } else { hd_snap.clone() },
         tier,
     );
-    if is_turn_ckpt && !thin_only {
-        seq.turn_ckpt_saved = true;
-    }
+    finalize_prefill_checkpoint(seq, insert_result, hd_snap, is_turn_ckpt, thin_only);
     // Release in-flight hold immediately once shared prefix boundary is cached so Swarm workers wake up!
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
 }
@@ -289,16 +339,27 @@ pub(super) fn finish_prefill_seq(
     ti_row: &[i32],
     tv_row: &[f32],
     lse_val: Option<f32>,
+    logit_row_idx: usize,
     tok: &Tokenizer,
     eos: u32,
     eot: u32,
     eom: u32,
 ) -> Result<()> {
+    // Only mark prefill done once sampling succeeds; on failure release
+    // the in-flight hold and flag the seq errored so no caller treats a
+    // half-finished prefill as ready to decode or caches it.
+    let (first, emitted_logit) = match sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, logit_row_idx) {
+        Ok(pair) => pair,
+        Err(e) => {
+            rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+            seq.errored = true;
+            return Err(e);
+        }
+    };
     seq.prefill_done = true;
-    let first = sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
     seq.anchor = first;
     seq.first_emitted = true;
-    let lr = lse_val.map(|lse| (ti_row, tv_row, lse));
+    let lr = lse_val.map(|lse| LogitRow { ids: ti_row, vals: tv_row, row_lse: lse, emitted_logit });
     emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
     // Full-prompt insert only when no turn checkpoint was saved: a
@@ -455,7 +516,7 @@ pub(super) fn step_prefill_chunk(
     }
     if is_last {
         let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };
-        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, tok, eos, eot, eom)?;
+        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, 0, tok, eos, eot, eom)?;
     }
     Ok(())
 }

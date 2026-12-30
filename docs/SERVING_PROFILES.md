@@ -47,8 +47,7 @@ If startup reports a VRAM budget error, reduce `--max-ctx` first, then
 P1, 1M, multi-agent:
 
 ```sh
-GLIMMER_SNAPSHOT_CACHE_MIB=4096
-./glimmer-forge.exe \
+GLIMMER_SNAPSHOT_CACHE_MIB=4096 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1048576 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
@@ -60,19 +59,19 @@ P1, 1.88M (1880448), max context:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1880448 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
-Pushed P1 `1.8M` (`1880448`) automatically uses DFlash-swap for vision
-turns.
+At P1 `1.8M` (`1880448`), vision turns automatically use DFlash-swap when
+free VRAM during vision encode falls below the parked-vision weight size
+plus 256 MiB headroom, regardless of `--max-ctx`.
 
 P2, 2M (standard):
 
 ```sh
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
-  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 2048 \
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
 ```
 
@@ -93,16 +92,21 @@ P3, LoRA, 1M:
 P1, 848K (848000) at 8 slots:
 
 ```sh
-GLIMMER_SNAPSHOT_CACHE_MIB=2048
-./glimmer-forge.exe \
+GLIMMER_SNAPSHOT_CACHE_MIB=2048 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 848000 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
-Pushed P1 `848K` automatically uses DFlash-swap for vision turns. At
-1 slot, P1 fits up to `~980K`.
+At P1 `848K`, vision turns automatically use DFlash-swap when free VRAM
+during vision encode falls below the parked-vision weight size plus 256 MiB
+headroom, regardless of `--max-ctx`. At 1 slot, P1 fits up to `~980K`.
+
+Multi-slot on 20 GiB: `--max-slots 4 --draft-slots 4 --swa-kv-type q4_1`
+uses about `17.6 GiB` (`18,019 MiB`) at 500K context (`+25.14 MiB` per
+`q4_1` SWA slot and `+50.63 MiB` per DFlash slot; `--draft-slots 2` saves
+`101 MiB` if desktop VRAM overhead is tight while sharing the two drafters
+across all four slots).
 
 P2, 1.80M (1805056):
 
@@ -110,8 +114,7 @@ P2, 1.80M (1805056):
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1805056 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 Opt-in host-RAM and disk KV tiers, when needed:
@@ -120,8 +123,7 @@ Opt-in host-RAM and disk KV tiers, when needed:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 524288 --max-slots 16 --swa-kv-type q4_1 --max-batch 1024 \
-  --kv-ram-mib 4096 --kv-cache-dir <dir> --kv-cache-disk-gib 32 \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --kv-ram-mib 4096 --kv-cache-dir <dir> --kv-cache-disk-gib 32
 ```
 
 ### 16 GiB: RTX A4000
@@ -132,8 +134,7 @@ P2 (`IQ3_XXS`) with DFlash-2 and `ParkedVision`, up to 772K:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 772608 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 P1 with DFlash-2 does not fit on 16 GiB. Engine-only
@@ -147,8 +148,7 @@ Use resident vision and larger multi-slot pools:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 2097152 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode auto \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode auto
 ```
 
 P1 maximum is `8.07M` (`7.2M+` with resident vision via
@@ -167,9 +167,16 @@ host RAM is limited or the working set is small. Raise
 prefixes. Use `--kv-ram-mib` for a host-RAM KV tier beyond VRAM, and
 `--kv-cache-dir` with `--kv-cache-disk-gib` for a disk KV tier, checking
 `forge_kv_ram_*` and `forge_kv_disk_*` in `/metrics` after enabling either.
+The disk tier also reports `forge_kv_disk_drops_by_reason_total{reason,kind}`,
+`forge_kv_disk_free_bytes`, and `forge_kv_disk_reserve_bytes` in `/metrics`.
+Set `serve --kv-cache-disk-min-free-gib` to defend a minimum free volume
+space (GiB) on the disk tier; when unset, the reserve defaults to 1/16 of
+the volume, clamped to 8-32 GiB, and `GLIMMER_KV_DISK_MIN_FREE_MIB` is the
+MiB env fallback when the flag is unset.
 
 | Opt-in | Use when |
 |---|---|
 | `GLIMMER_SNAPSHOT_CACHE_MIB` | Multi-agent use with many distinct prefixes and spare host RAM. |
 | `--kv-ram-mib` | KV working set exceeds VRAM and host RAM is available. |
 | `--kv-cache-dir` with `--kv-cache-disk-gib` | A disk-backed KV tier is needed beyond the host-RAM tier. |
+| `--kv-cache-disk-min-free-gib` | A fixed free-space reserve (GiB) should be defended on the disk tier volume. |

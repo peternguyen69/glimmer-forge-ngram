@@ -8,6 +8,8 @@ pub mod spec_bench;
 pub mod vision;
 
 #[cfg(test)]
+mod doc_recipe_tests;
+#[cfg(test)]
 mod qe_tests;
 #[cfg(test)]
 mod tests;
@@ -98,7 +100,7 @@ pub(super) fn run_spec_generate(
     } else {
         None
     };
-    let mut gov = SpecGovernor::default();
+    let mut gov = SpecGovernor::new(eng.backend.is_mixed());
     let mut planner = HybridDraftPlanner::new(params.seed);
 
     let t_start = std::time::Instant::now();
